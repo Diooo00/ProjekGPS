@@ -15,9 +15,9 @@ import networkx as nx
 import osmnx as ox
 import pandas as pd
 import requests
+import shapely
 from pyproj import CRS, Transformer
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
-from shapely.ops import transform as shapely_transform
 
 from src.config import (
     CACHE_DIR,
