@@ -125,7 +125,11 @@ def _project_geometry(
     if src == dst:
         return geometry
     transformer = Transformer.from_crs(src, dst, always_xy=True)
-    return shapely_transform(lambda x, y, z=None: transformer.transform(x, y), geometry)
+    return shapely.transform(
+        geometry,
+        transformer.transform,
+        interleaved=False,
+    )
 
 
 def _calculate_polygon_area_km2(polygon_wgs84: PolygonLike) -> float:
@@ -138,6 +142,18 @@ def _calculate_polygon_area_km2(polygon_wgs84: PolygonLike) -> float:
         projected = gdf.to_crs(CRS_FALLBACK_METRIC)
     area_m2 = float(projected.geometry.area.iloc[0])
     return area_m2 / 1_000_000.0
+
+
+def _validate_max_area_km2(max_area_km2: float) -> float:
+    """Pastikan batas luas yang diberikan finite dan lebih besar dari nol."""
+    try:
+        max_area = float(max_area_km2)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("max_area_km2 harus berupa angka finite yang lebih besar dari nol.") from exc
+
+    if not math.isfinite(max_area) or max_area <= 0:
+        raise ValueError("max_area_km2 harus berupa angka finite yang lebih besar dari nol.")
+    return max_area
 
 
 def _ensure_valid_edge_lengths(graph: nx.MultiDiGraph) -> None:
@@ -214,6 +230,7 @@ def validate_area_size(
     max_area_km2: float = DEFAULT_MAX_AREA_KM2,
 ) -> tuple[float, Optional[str]]:
     """Memvalidasi apakah luas wilayah berada dalam batas aman operasional."""
+    max_area_km2 = _validate_max_area_km2(max_area_km2)
     area_km2 = _calculate_polygon_area_km2(polygon_wgs84)
 
     if area_km2 <= 0:
@@ -245,7 +262,7 @@ def fetch_road_graph(
             polygon_wgs84,
             network_type=network_type,
             simplify=True,
-            retain_all=False,
+            retain_all=True,
         )
     except (requests.exceptions.RequestException, TimeoutError) as exc:
         raise OSMConnectionError(
@@ -277,6 +294,18 @@ def fetch_road_graph(
 
     if not isinstance(projected_graph, nx.MultiDiGraph):
         projected_graph = nx.MultiDiGraph(projected_graph)
+
+    if projected_graph.number_of_nodes() == 0 or projected_graph.number_of_edges() == 0:
+        raise EmptyGraphError(
+            f"Graf jaringan jalan untuk tipe '{network_type}' kosong setelah diproyeksikan."
+        )
+
+    components = list(nx.weakly_connected_components(projected_graph))
+    projected_graph.graph["component_count"] = len(components)
+    projected_graph.graph["largest_component_node_count"] = max(
+        (len(component) for component in components),
+        default=0,
+    )
 
     _ensure_valid_edge_lengths(projected_graph)
     return projected_graph
