@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List
 
 import pandas as pd
@@ -10,10 +11,12 @@ import streamlit as st
 from src.config import (
     CRS_WGS84,
     CUSTOMER_COUNT_RANGE,
+    DEFAULT_MIN_SEPARATION_M,
     DETOUR_RATIO_RANGE,
     EDGE_OVERLAP_RANGE,
     K_CANDIDATES_RANGE,
     MAX_ALTERNATIVES_RANGE,
+    MIN_SEPARATION_RANGE_M,
     SNAP_DISTANCE_RANGE_M,
 )
 from src.map_visualization import (
@@ -34,10 +37,14 @@ from src.ui_state import (
     build_route_comparison_table,
     get_active_customer,
     get_selected_restaurant,
+    import_manual_restaurants_csv,
     invalidate_route_results,
     load_osm_area,
+    load_osm_area_from_bbox,
     reset_simulation_state,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -82,12 +89,23 @@ def render_dashboard_page() -> None:
     with col_right:
         st.markdown("#### Status Sesi Saat Ini")
         if graph_status["loaded"]:
+            g_sum = st.session_state.get("graph_summary") or {}
+            fetched_at = st.session_state.get("active_area_fetched_at") or "-"
+            src_type = (
+                "Bounding Box Manual"
+                if st.session_state.get("active_area_source_type") == "bbox"
+                else "Geocoding Nama Wilayah"
+            )
             st.success(graph_status["message"])
             st.write(
-                f"- **Luas wilayah:** {st.session_state['active_area_km2']:.2f} km²\n"
+                f"- **Luas wilayah:** {st.session_state['active_area_km2']:.2f} km² ({src_type})\n"
+                f"- **Waktu pengambilan data:** {fetched_at}\n"
                 f"- **Tipe jaringan:** `{st.session_state['network_type']}` | **CRS Metrik:** `{st.session_state['graph_crs']}`\n"
-                f"- **Pelanggan tersimpan:** {len(customers)} titik\n"
-                f"- **Status rute:** {'Tersedia' if routes else 'Belum dihitung'}"
+                f"- **Konektivitas graf:** WCC = {g_sum.get('weakly_connected_components', '-')} | "
+                f"SCC = {g_sum.get('strongly_connected_components', '-')} | "
+                f"Edge satu arah = {g_sum.get('oneway_edge_count', '-')}\n"
+                f"- **Pelanggan tersimpan:** {len(customers)} titik | "
+                f"**Status rute:** {'Tersedia' if routes else 'Belum dihitung'}"
             )
         else:
             st.info(
@@ -110,54 +128,128 @@ def render_data_area_page() -> None:
     col_form, col_info = st.columns([1.25, 1])
 
     with col_form:
-        with st.form("load_area_form", clear_on_submit=False):
-            st.markdown("##### Muat Wilayah dari OpenStreetMap")
-            place_input = st.text_input(
-                "Nama Wilayah (Geocoding OSM)",
-                value=st.session_state["active_area_name"] or "Gondokusuman, Yogyakarta, Indonesia",
-                placeholder="Contoh: Gondokusuman, Yogyakarta, Indonesia",
-            )
-            c_net, c_cafe = st.columns([1, 1])
-            with c_net:
-                net_type = st.selectbox(
-                    "Tipe Jaringan Jalan",
-                    options=["drive", "drive_service", "all"],
-                    index=["drive", "drive_service", "all"].index(st.session_state["network_type"])
-                    if st.session_state["network_type"] in ("drive", "drive_service", "all")
-                    else 0,
-                )
-            with c_cafe:
-                st.write("")
-                st.write("")
-                include_cafes = st.checkbox(
-                    "Sertakan kafe (amenity=cafe)",
-                    value=bool(st.session_state.get("include_cafes", False)),
-                )
+        input_mode = st.radio(
+            "Metode Pemilihan Wilayah",
+            options=["Pencarian Nama Wilayah (Geocoding OSM)", "Bounding Box Manual (Koordinat WGS84)"],
+            horizontal=True,
+            key="area_input_mode_radio",
+        )
 
-            submit_load = st.form_submit_button("Muat Wilayah & Jaringan Jalan", type="primary")
+        if input_mode == "Pencarian Nama Wilayah (Geocoding OSM)":
+            with st.form("load_area_form", clear_on_submit=False):
+                st.markdown("##### Muat Wilayah dari OpenStreetMap")
+                place_input = st.text_input(
+                    "Nama Wilayah (Geocoding OSM)",
+                    value=st.session_state["active_area_name"] or "Gondokusuman, Yogyakarta, Indonesia",
+                    placeholder="Contoh: Gondokusuman, Yogyakarta, Indonesia",
+                )
+                c_net, c_cafe = st.columns([1, 1])
+                with c_net:
+                    net_type = st.selectbox(
+                        "Tipe Jaringan Jalan",
+                        options=["drive", "drive_service", "all"],
+                        index=["drive", "drive_service", "all"].index(st.session_state["network_type"])
+                        if st.session_state["network_type"] in ("drive", "drive_service", "all")
+                        else 0,
+                    )
+                with c_cafe:
+                    st.write("")
+                    st.write("")
+                    include_cafes = st.checkbox(
+                        "Sertakan kafe (amenity=cafe)",
+                        value=bool(st.session_state.get("include_cafes", False)),
+                    )
 
-        if submit_load:
-            if not place_input.strip():
-                st.error("Nama wilayah tidak boleh kosong.")
-            else:
-                with st.spinner(f"Mengunduh graf jaringan jalan & POI restoran untuk '{place_input}'..."):
+                submit_load = st.form_submit_button("Muat Wilayah & Jaringan Jalan", type="primary")
+
+            if submit_load:
+                if not place_input.strip():
+                    st.error("Nama wilayah tidak boleh kosong.")
+                else:
+                    with st.spinner(f"Mengunduh graf jaringan jalan & POI restoran untuk '{place_input}'..."):
+                        try:
+                            load_osm_area(
+                                place_name=place_input,
+                                network_type=net_type,
+                                include_cafes=include_cafes,
+                            )
+                            st.success(st.session_state["graph_status"]["message"])
+                            if st.session_state.get("area_warning"):
+                                st.warning(st.session_state["area_warning"])
+                        except OSMServiceError as exc:
+                            logger.warning("OSMServiceError saat memuat wilayah '%s': %s", place_input, exc)
+                            st.error(str(exc))
+                        except Exception:
+                            logger.exception("Kesalahan tidak terduga saat memuat wilayah '%s'.", place_input)
+                            st.error(
+                                "Terjadi kendala saat memuat data wilayah dari OpenStreetMap. "
+                                "Periksa koneksi internet atau coba wilayah lain."
+                            )
+        else:
+            existing_bounds = st.session_state.get("active_area_bounds") or (110.365, -7.790, 110.385, -7.775)
+            with st.form("load_bbox_form", clear_on_submit=False):
+                st.markdown("##### Muat Wilayah dari Bounding Box Manual (EPSG:4326)")
+                bbox_label = st.text_input(
+                    "Label Wilayah (Opsional)",
+                    value="",
+                    placeholder="Contoh: Area Uji Pusat Kota",
+                )
+                b_c1, b_c2 = st.columns(2)
+                min_lat = b_c1.number_input("Latitude Selatan (Min Lat)", value=float(existing_bounds[1]), format="%.6f")
+                max_lat = b_c2.number_input("Latitude Utara (Max Lat)", value=float(existing_bounds[3]), format="%.6f")
+                min_lon = b_c1.number_input("Longitude Barat (Min Lon)", value=float(existing_bounds[0]), format="%.6f")
+                max_lon = b_c2.number_input("Longitude Timur (Max Lon)", value=float(existing_bounds[2]), format="%.6f")
+
+                bc_net, bc_cafe = st.columns([1, 1])
+                with bc_net:
+                    bbox_net_type = st.selectbox(
+                        "Tipe Jaringan Jalan",
+                        options=["drive", "drive_service", "all"],
+                        index=["drive", "drive_service", "all"].index(st.session_state["network_type"])
+                        if st.session_state["network_type"] in ("drive", "drive_service", "all")
+                        else 0,
+                        key="bbox_net_type_select",
+                    )
+                with bc_cafe:
+                    st.write("")
+                    st.write("")
+                    bbox_include_cafes = st.checkbox(
+                        "Sertakan kafe (amenity=cafe)",
+                        value=bool(st.session_state.get("include_cafes", False)),
+                        key="bbox_include_cafes_cb",
+                    )
+
+                submit_bbox = st.form_submit_button("Muat Wilayah dari Bounding Box", type="primary")
+
+            if submit_bbox:
+                with st.spinner("Mengunduh graf jaringan jalan & POI restoran pada bounding box..."):
                     try:
-                        load_osm_area(
-                            place_name=place_input,
-                            network_type=net_type,
-                            include_cafes=include_cafes,
+                        load_osm_area_from_bbox(
+                            min_lat=float(min_lat),
+                            max_lat=float(max_lat),
+                            min_lon=float(min_lon),
+                            max_lon=float(max_lon),
+                            area_label=bbox_label,
+                            network_type=bbox_net_type,
+                            include_cafes=bbox_include_cafes,
                         )
                         st.success(st.session_state["graph_status"]["message"])
                         if st.session_state.get("area_warning"):
                             st.warning(st.session_state["area_warning"])
                     except OSMServiceError as exc:
+                        logger.warning("OSMServiceError saat memuat bounding box: %s", exc)
                         st.error(str(exc))
-                    except Exception as exc:
-                        st.error(f"Gagal memuat data wilayah: {exc}")
+                    except Exception:
+                        logger.exception("Kesalahan tidak terduga saat memuat bounding box.")
+                        st.error(
+                            "Terjadi kendala saat memuat data wilayah dari bounding box. "
+                            "Pastikan koordinat valid dan koneksi internet tersedia."
+                        )
 
     with col_info:
-        st.markdown("##### Statistik Graf & Data Restoran")
+        st.markdown("##### Statistik Graf & Metadata Wilayah")
         status = st.session_state["graph_status"]
+        g_sum = st.session_state.get("graph_summary") or {}
         m1, m2 = st.columns(2)
         m1.metric("Jumlah Node", f"{status['node_count']:,}")
         m2.metric("Jumlah Edge", f"{status['edge_count']:,}")
@@ -167,8 +259,20 @@ def render_data_area_page() -> None:
         m4.metric("Restoran Terdeteksi", f"{len(st.session_state['restaurants']):,}")
 
         if status["loaded"]:
+            m5, m6 = st.columns(2)
+            m5.metric("Weakly Connected (WCC)", f"{g_sum.get('weakly_connected_components', '-')}")
+            m6.metric("Strongly Connected (SCC)", f"{g_sum.get('strongly_connected_components', '-')}")
+
+            bounds = st.session_state.get("active_area_bounds")
+            bounds_str = (
+                f"S={bounds[1]:.5f}, W={bounds[0]:.5f}, N={bounds[3]:.5f}, E={bounds[2]:.5f}"
+                if bounds
+                else "-"
+            )
             st.caption(
-                f"CRS Metrik Graf: `{st.session_state['graph_crs']}` | "
+                f"Waktu pengambilan data: {st.session_state.get('active_area_fetched_at') or '-'} | "
+                f"CRS Metrik: `{st.session_state['graph_crs']}`\n\n"
+                f"BBox (WGS84): `{bounds_str}` | Edge satu arah: {g_sum.get('oneway_edge_count', '-')}\n\n"
                 f"Wilayah: {st.session_state['active_area_display_name'] or st.session_state['active_area_name']}"
             )
             if st.button("Hapus Data Wilayah Aktif", use_container_width=True):
@@ -183,23 +287,49 @@ def render_data_area_page() -> None:
         st.info("Muat wilayah terlebih dahulu untuk melihat daftar restoran atau menambahkan restoran manual.")
         return
 
-    with st.expander("Tambah Restoran Manual (di dalam batas wilayah)", expanded=len(st.session_state["restaurants"]) == 0):
-        poly = st.session_state["active_polygon"]
-        centroid = poly.centroid
-        with st.form("add_manual_rest_form", clear_on_submit=True):
-            r_name = st.text_input("Nama Restoran", placeholder="Contoh: Warung Simulasi A")
-            c_lat, c_lon = st.columns(2)
-            r_lat = c_lat.number_input("Latitude", value=float(round(centroid.y, 6)), format="%.6f")
-            r_lon = c_lon.number_input("Longitude", value=float(round(centroid.x, 6)), format="%.6f")
-            add_btn = st.form_submit_button("Tambah Restoran")
+    with st.expander("Tambah Restoran Manual atau Impor CSV (di dalam batas wilayah)", expanded=len(st.session_state["restaurants"]) == 0):
+        tab_single, tab_csv = st.tabs(["Input Satu Restoran", "Impor Daftar CSV"])
 
-        if add_btn:
-            ok, msg, _ = add_manual_restaurant(name=r_name, lon=float(r_lon), lat=float(r_lat))
-            if ok:
-                st.success(msg)
-                st.rerun()
-            else:
-                st.error(msg)
+        with tab_single:
+            poly = st.session_state["active_polygon"]
+            centroid = poly.centroid
+            with st.form("add_manual_rest_form", clear_on_submit=True):
+                r_name = st.text_input("Nama Restoran", placeholder="Contoh: Warung Simulasi A")
+                c_lat, c_lon = st.columns(2)
+                r_lat = c_lat.number_input("Latitude", value=float(round(centroid.y, 6)), format="%.6f")
+                r_lon = c_lon.number_input("Longitude", value=float(round(centroid.x, 6)), format="%.6f")
+                add_btn = st.form_submit_button("Tambah Restoran")
+
+            if add_btn:
+                ok, msg, _ = add_manual_restaurant(name=r_name, lon=float(r_lon), lat=float(r_lat))
+                if ok:
+                    st.success(msg)
+                    st.rerun()
+                else:
+                    st.error(msg)
+
+        with tab_csv:
+            st.caption(
+                "Unggah file CSV dengan kolom wajib: `name` (atau `nama`), `latitude` (atau `lat`), "
+                "`longitude` (atau `lon`), serta kolom opsional `amenity`. Seluruh data CSV diberi label `MANUAL`."
+            )
+            uploaded_csv = st.file_uploader(
+                "Pilih File CSV Restoran",
+                type=["csv"],
+                key="manual_rest_csv_uploader",
+            )
+            if uploaded_csv is not None and st.button("Impor Restoran dari CSV", key="import_csv_btn"):
+                added_count, csv_warnings = import_manual_restaurants_csv(uploaded_csv.getvalue())
+                if added_count > 0:
+                    st.success(f"Berhasil mengimpor {added_count} restoran manual dari CSV.")
+                else:
+                    st.error("Tidak ada restoran yang berhasil diimpor dari file CSV.")
+                for w in csv_warnings[:10]:
+                    st.warning(w)
+                if len(csv_warnings) > 10:
+                    st.warning(f"...dan {len(csv_warnings) - 10} peringatan lainnya.")
+                if added_count > 0:
+                    st.rerun()
 
     restaurants = st.session_state["restaurants"]
     if restaurants:
@@ -324,6 +454,8 @@ def render_simulation_page() -> None:
                     seed=int(params["random_seed"]),
                     max_snap_distance_m=float(params["max_snap_distance_m"]),
                     source_crs=CRS_WGS84,
+                    restaurant=selected_rest,
+                    min_separation_m=float(params.get("min_separation_m", DEFAULT_MIN_SEPARATION_M)),
                 )
                 generated = [c.to_dict() for c in res["customers"]]
                 st.session_state["customer_points"] = generated
@@ -337,7 +469,9 @@ def render_simulation_page() -> None:
                         f"(dari {res['attempts']} percobaan)."
                     )
                 else:
-                    st.error("Gagal menemukan titik pelanggan valid dalam batas jarak snap saat ini.")
+                    st.error(
+                        "Gagal menemukan titik pelanggan valid dalam batas jarak snap dan jarak minimum restoran saat ini."
+                    )
                 st.rerun()
 
         customer_list = st.session_state["customer_points"]
@@ -391,6 +525,14 @@ def render_simulation_page() -> None:
             max_value=float(SNAP_DISTANCE_RANGE_M[1]),
             value=float(params["max_snap_distance_m"]),
             step=10.0,
+        )
+        params["min_separation_m"] = st.slider(
+            "Jarak Min. Pelanggan-Restoran (m)",
+            min_value=float(MIN_SEPARATION_RANGE_M[0]),
+            max_value=float(MIN_SEPARATION_RANGE_M[1]),
+            value=float(params.get("min_separation_m", DEFAULT_MIN_SEPARATION_M)),
+            step=10.0,
+            help="Menolak titik pelanggan yang identik atau terlalu dekat dari restoran (0 untuk menonaktifkan batas jarak, titik identik tetap ditolak).",
         )
 
         # Deteksi jika pasangan restoran/pelanggan atau parameter berbeda dari rute terakhir -> bersihkan rute basi
@@ -463,9 +605,13 @@ def render_simulation_page() -> None:
                     else:
                         invalidate_route_results()
                         st.error(order.error_message or "Rute tidak dapat ditemukan.")
-                except Exception as exc:
+                except Exception:
+                    logger.exception("Kesalahan tidak terduga saat menghitung rute pengantaran.")
                     invalidate_route_results()
-                    st.error(f"Terjadi kesalahan saat menghitung rute: {exc}")
+                    st.error(
+                        "Terjadi kendala internal saat menghitung rute. "
+                        "Silakan coba pilih pelanggan atau restoran lain, atau periksa log aplikasi."
+                    )
 
     # === PANEL KANAN: PETA & HASIL ===
     with col_map:
@@ -533,6 +679,8 @@ def render_simulation_page() -> None:
                         max_snap_distance_m=float(params["max_snap_distance_m"]),
                         customer_id="CUST-MANUAL",
                         source_crs=CRS_WGS84,
+                        restaurant=selected_rest,
+                        min_separation_m=float(params.get("min_separation_m", DEFAULT_MIN_SEPARATION_M)),
                     )
                     if cust.is_valid:
                         st.session_state["customer_points"] = [cust.to_dict()]
@@ -621,6 +769,19 @@ def render_methodology_page() -> None:
                  $$\\text{Overlap}(P_{\\text{alt}}, P^*) = \\frac{\\sum_{e \\in P_{\\text{alt}} \\cap P^*} w(e)}{\\sum_{e \\in P_{\\text{alt}}} w(e)} \\le \\beta$$
             """
         )
+
+    st.divider()
+    st.markdown("#### 5. Batasan Sistem & Kejujuran Model (MVP)")
+    st.markdown(
+        """
+        - **Bukan navigasi komersial real-time:** Aplikasi ini adalah simulasi pemodelan rute berbasis jaringan jalan OpenStreetMap, bukan layanan navigasi langsung di lapangan.
+        - **Tidak menggunakan data lalu lintas real-time:** Sistem tidak mengklaim kondisi kemacetan, penutupan jalan sementara, cuaca, maupun estimasi waktu tempuh (ETA) aktual.
+        - **Fokus optimasi jarak jaringan jalan:** Biaya rute dihitung semata-mata berdasarkan panjang ruas jalan (`length` dalam meter) pada graf berarah.
+        - **Keterbatasan data OpenStreetMap:** Kelengkapan atribut OSM (seperti arah satu arah, kategori jalan, dan POI restoran) bergantung pada kontributor dan dapat berubah sewaktu-waktu.
+        - **Aturan lalu lintas kompleks belum sepenuhnya dimodelkan:** Pembatasan belok (*turn restriction*) kompleks, akses jalan privat/terbatas, dan kondisi fisik jalan di lapangan belum tentu seluruhnya terwakili pada model MVP.
+        - **Kepatuhan layanan & atribusi OSM:** Aplikasi menerapkan caching lokal, identifikasi `User-Agent`, tidak melakukan *bulk tile download*, serta mencantumkan atribusi `© OpenStreetMap contributors`.
+        """
+    )
 
     st.divider()
     st.caption(

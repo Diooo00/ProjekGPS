@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -14,8 +16,8 @@ import osmnx as ox
 import pandas as pd
 import requests
 from pyproj import CRS, Transformer
-from shapely.geometry import LineString, MultiPolygon, Point, Polygon
-import shapely
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.ops import transform as shapely_transform
 
 from src.config import (
     CACHE_DIR,
@@ -30,6 +32,7 @@ from src.config import (
     WARNING_AREA_KM2,
     ensure_directories,
 )
+from src.graph_builder import get_graph_summary
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +79,10 @@ class AreaData:
     node_count: int
     edge_count: int
     restaurant_count: int
+    fetched_at: str = ""
+    bounds_wgs84: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    source_type: str = "place_name"
+    graph_summary: dict[str, Any] = field(default_factory=dict)
 
 
 def configure_osmnx(
@@ -430,18 +437,63 @@ def normalize_restaurant_data(
     return pd.DataFrame(records, columns=columns)
 
 
-def load_operational_area(
+def create_bbox_polygon(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+) -> Polygon:
+    """Membentuk dan memvalidasi poligon bounding box WGS84 (EPSG:4326)."""
+    coords = (min_lat, max_lat, min_lon, max_lon)
+    if not all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in coords):
+        raise AreaNotFoundError("Koordinat bounding box harus berupa angka yang valid.")
+
+    s_lat, n_lat = float(min_lat), float(max_lat)
+    w_lon, e_lon = float(min_lon), float(max_lon)
+
+    if not (-90.0 <= s_lat <= 90.0 and -90.0 <= n_lat <= 90.0):
+        raise AreaNotFoundError("Nilai latitude bounding box harus berada di antara -90 dan 90.")
+    if not (-180.0 <= w_lon <= 180.0 and -180.0 <= e_lon <= 180.0):
+        raise AreaNotFoundError("Nilai longitude bounding box harus berada di antara -180 dan 180.")
+    if s_lat >= n_lat:
+        raise AreaNotFoundError("Latitude minimum (Selatan) harus lebih kecil dari latitude maksimum (Utara).")
+    if w_lon >= e_lon:
+        raise AreaNotFoundError("Longitude minimum (Barat) harus lebih kecil dari longitude maksimum (Timur).")
+
+    poly = box(w_lon, s_lat, e_lon, n_lat)
+    if not poly.is_valid or poly.is_empty:
+        raise AreaNotFoundError("Bounding box menghasilkan poligon yang tidak valid.")
+    return poly
+
+
+def _build_graph_summary_dict(graph: nx.MultiDiGraph) -> dict[str, Any]:
+    """Ringkas statistik topologi & konektivitas graf menggunakan src/graph_builder.py."""
+    summary = get_graph_summary(graph)
+    return {
+        "node_count": summary.node_count,
+        "edge_count": summary.edge_count,
+        "crs": summary.crs,
+        "is_projected": summary.is_projected,
+        "weakly_connected_components": summary.weakly_connected_components,
+        "strongly_connected_components": summary.strongly_connected_components,
+        "largest_wcc_nodes": summary.largest_wcc_nodes,
+        "largest_scc_nodes": summary.largest_scc_nodes,
+        "bounds": summary.bounds,
+        "total_length_m": round(summary.total_length_m, 2),
+        "oneway_edge_count": summary.oneway_edge_count,
+    }
+
+
+def _build_area_data_from_polygon(
     place_name: str,
+    display_name: str,
+    polygon_wgs84: PolygonLike,
+    source_type: str,
     network_type: str = DEFAULT_NETWORK_TYPE,
     max_area_km2: float = DEFAULT_MAX_AREA_KM2,
     include_cafes: bool = False,
-    use_cache: bool = True,
 ) -> AreaData:
-    """Pipeline lengkap pemuatan wilayah operasional dari OpenStreetMap."""
-    max_area_km2 = _validate_max_area_km2(max_area_km2)
-    configure_osmnx(use_cache=use_cache)
-
-    display_name, polygon_wgs84 = geocode_area(place_name)
+    """Pipeline bersama untuk memuat graf, statistik konektivitas, dan POI dari poligon WGS84."""
     area_km2, area_warning = validate_area_size(polygon_wgs84, max_area_km2=max_area_km2)
     graph = fetch_road_graph(polygon_wgs84, network_type=network_type)
 
@@ -451,6 +503,11 @@ def load_operational_area(
 
     raw_restaurants = fetch_restaurants(polygon_wgs84, include_cafes=include_cafes)
     restaurants_df = normalize_restaurant_data(raw_restaurants, polygon_wgs84)
+
+    fetched_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+    minx, miny, maxx, maxy = polygon_wgs84.bounds
+    bounds_wgs84 = (round(float(minx), 6), round(float(miny), 6), round(float(maxx), 6), round(float(maxy), 6))
+    graph_summary = _build_graph_summary_dict(graph)
 
     return AreaData(
         place_name=place_name.strip(),
@@ -467,4 +524,154 @@ def load_operational_area(
         node_count=graph.number_of_nodes(),
         edge_count=graph.number_of_edges(),
         restaurant_count=len(restaurants_df),
+        fetched_at=fetched_at,
+        bounds_wgs84=bounds_wgs84,
+        source_type=source_type,
+        graph_summary=graph_summary,
+    )
+
+
+def parse_manual_restaurants_csv(
+    csv_content: Union[bytes, str],
+    polygon_wgs84: PolygonLike,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Mem-parsing file CSV restoran manual, memvalidasi batas poligon, dan memberi label source='manual'."""
+    if isinstance(csv_content, bytes):
+        text = csv_content.decode("utf-8-sig", errors="replace")
+    else:
+        text = str(csv_content)
+
+    if not text.strip():
+        return [], ["File CSV kosong."]
+
+    try:
+        df = pd.read_csv(io.StringIO(text))
+    except Exception as exc:
+        logger.warning("Gagal membaca file CSV restoran manual: %s", exc)
+        return [], ["Format CSV tidak dapat dibaca. Pastikan pemisah kolom menggunakan koma (,)."]
+
+    if df.empty:
+        return [], ["File CSV tidak memiliki baris data."]
+
+    col_map = {str(c).strip().lower(): c for c in df.columns}
+    name_col = next((col_map[k] for k in ("name", "nama", "nama_restoran", "restaurant_name") if k in col_map), None)
+    lat_col = next((col_map[k] for k in ("latitude", "lat", "y") if k in col_map), None)
+    lon_col = next((col_map[k] for k in ("longitude", "lon", "lng", "long", "x") if k in col_map), None)
+    amenity_col = next((col_map[k] for k in ("amenity", "kategori", "category") if k in col_map), None)
+
+    missing = []
+    if name_col is None:
+        missing.append("name/nama")
+    if lat_col is None:
+        missing.append("latitude/lat")
+    if lon_col is None:
+        missing.append("longitude/lon")
+    if missing:
+        return [], [f"Kolom wajib tidak ditemukan pada CSV: {', '.join(missing)}."]
+
+    valid_records: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen_keys: set[tuple[str, float, float]] = set()
+
+    for row_idx, row in df.iterrows():
+        line_no = int(row_idx) + 2  # Baris 1 adalah header
+        raw_name = row.get(name_col)
+        if pd.isna(raw_name) or not str(raw_name).strip():
+            warnings.append(f"Baris {line_no} dilewati: nama restoran kosong.")
+            continue
+        name = str(raw_name).strip()
+
+        try:
+            lat = float(row.get(lat_col))
+            lon = float(row.get(lon_col))
+        except (TypeError, ValueError):
+            warnings.append(f"Baris {line_no} ('{name}') dilewati: koordinat bukan angka valid.")
+            continue
+
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            warnings.append(f"Baris {line_no} ('{name}') dilewati: koordinat di luar rentang WGS84.")
+            continue
+
+        pt = Point(lon, lat)
+        if not polygon_wgs84.covers(pt):
+            warnings.append(f"Baris {line_no} ('{name}') dilewati: titik berada di luar batas wilayah aktif.")
+            continue
+
+        dedup_key = (name.lower(), round(lon, 5), round(lat, 5))
+        if dedup_key in seen_keys:
+            warnings.append(f"Baris {line_no} ('{name}') dilewati: duplikat di dalam CSV.")
+            continue
+        seen_keys.add(dedup_key)
+
+        amenity = "restaurant"
+        if amenity_col is not None and pd.notna(row.get(amenity_col)) and str(row.get(amenity_col)).strip():
+            amenity = str(row.get(amenity_col)).strip()
+
+        valid_records.append(
+            {
+                "name": name,
+                "lat": round(lat, 6),
+                "lon": round(lon, 6),
+                "amenity": amenity,
+                "source": "manual",
+            }
+        )
+
+    return valid_records, warnings
+
+
+def load_operational_area(
+    place_name: str,
+    network_type: str = DEFAULT_NETWORK_TYPE,
+    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+    include_cafes: bool = False,
+    use_cache: bool = True,
+) -> AreaData:
+    """Pipeline lengkap pemuatan wilayah operasional dari OpenStreetMap (via geocoding nama wilayah)."""
+    configure_osmnx(use_cache=use_cache)
+    display_name, polygon_wgs84 = geocode_area(place_name)
+    return _build_area_data_from_polygon(
+        place_name=place_name,
+        display_name=display_name,
+        polygon_wgs84=polygon_wgs84,
+        source_type="place_name",
+        network_type=network_type,
+        max_area_km2=max_area_km2,
+        include_cafes=include_cafes,
+    )
+
+
+def load_operational_area_from_bbox(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+    area_label: str = "",
+    network_type: str = DEFAULT_NETWORK_TYPE,
+    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+    include_cafes: bool = False,
+    use_cache: bool = True,
+) -> AreaData:
+    """Pipeline lengkap pemuatan wilayah operasional dari koordinat bounding box manual (WGS84)."""
+    configure_osmnx(use_cache=use_cache)
+    polygon_wgs84 = create_bbox_polygon(
+        min_lat=min_lat,
+        max_lat=max_lat,
+        min_lon=min_lon,
+        max_lon=max_lon,
+    )
+    cleaned_label = area_label.strip() or (
+        f"Bounding Box ({min_lat:.4f}, {min_lon:.4f}) - ({max_lat:.4f}, {max_lon:.4f})"
+    )
+    display_name = (
+        f"{cleaned_label} [BBox: S={min_lat:.5f}, W={min_lon:.5f}, N={max_lat:.5f}, E={max_lon:.5f}]"
+    )
+    return _build_area_data_from_polygon(
+        place_name=cleaned_label,
+        display_name=display_name,
+        polygon_wgs84=polygon_wgs84,
+        source_type="bbox",
+        network_type=network_type,
+        max_area_km2=max_area_km2,
+        include_cafes=include_cafes,
     )

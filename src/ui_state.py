@@ -16,10 +16,16 @@ from src.config import (
     DEFAULT_MAX_DETOUR_RATIO,
     DEFAULT_MAX_EDGE_OVERLAP_RATIO,
     DEFAULT_MAX_SNAP_DISTANCE_M,
+    DEFAULT_MIN_SEPARATION_M,
     DEFAULT_NETWORK_TYPE,
     DEFAULT_RANDOM_SEED,
 )
-from src.osm_service import AreaData, load_operational_area
+from src.osm_service import (
+    AreaData,
+    load_operational_area,
+    load_operational_area_from_bbox,
+    parse_manual_restaurants_csv,
+)
 from src.simulation import Restaurant, is_point_inside_polygon, snap_restaurant_to_graph
 
 DEFAULT_SIMULATION_PARAMS: Dict[str, Any] = {
@@ -28,6 +34,7 @@ DEFAULT_SIMULATION_PARAMS: Dict[str, Any] = {
     "max_detour_ratio": DEFAULT_MAX_DETOUR_RATIO,
     "max_overlap_ratio": DEFAULT_MAX_EDGE_OVERLAP_RATIO,
     "max_snap_distance_m": DEFAULT_MAX_SNAP_DISTANCE_M,
+    "min_separation_m": DEFAULT_MIN_SEPARATION_M,
     "customer_count": DEFAULT_CUSTOMER_COUNT,
     "random_seed": DEFAULT_RANDOM_SEED,
 }
@@ -40,11 +47,15 @@ def init_session_state() -> None:
         "active_area_name": "",
         "active_area_display_name": "",
         "active_area_km2": 0.0,
+        "active_area_fetched_at": "",
+        "active_area_bounds": None,
+        "active_area_source_type": "",
         "area_warning": None,
         "active_polygon": None,
         "active_polygon_projected": None,
         "road_graph": None,
         "graph_crs": None,
+        "graph_summary": {},
         "network_type": DEFAULT_NETWORK_TYPE,
         "include_cafes": False,
         "graph_status": {
@@ -95,11 +106,15 @@ def reset_simulation_state(keep_area: bool = True) -> None:
         st.session_state["active_area_name"] = ""
         st.session_state["active_area_display_name"] = ""
         st.session_state["active_area_km2"] = 0.0
+        st.session_state["active_area_fetched_at"] = ""
+        st.session_state["active_area_bounds"] = None
+        st.session_state["active_area_source_type"] = ""
         st.session_state["area_warning"] = None
         st.session_state["active_polygon"] = None
         st.session_state["active_polygon_projected"] = None
         st.session_state["road_graph"] = None
         st.session_state["graph_crs"] = None
+        st.session_state["graph_summary"] = {}
         st.session_state["restaurants"] = []
         st.session_state["selected_restaurant_id"] = None
         st.session_state["graph_status"] = {
@@ -127,20 +142,33 @@ def _cached_load_area(
     )
 
 
-def load_osm_area(
-    place_name: str,
-    network_type: str = DEFAULT_NETWORK_TYPE,
-    include_cafes: bool = False,
-    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+@st.cache_resource(show_spinner=False)
+def _cached_load_area_from_bbox(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+    area_label: str,
+    network_type: str,
+    include_cafes: bool,
+    max_area_km2: float,
 ) -> AreaData:
-    """Muat wilayah operasional via `osm_service.py`, lakukan snapping restoran, dan simpan ke state."""
-    area_data = _cached_load_area(
-        place_name=place_name.strip(),
+    """Cache hasil pemuatan area OSM dari bounding box manual."""
+    return load_operational_area_from_bbox(
+        min_lat=min_lat,
+        max_lat=max_lat,
+        min_lon=min_lon,
+        max_lon=max_lon,
+        area_label=area_label,
         network_type=network_type,
-        include_cafes=include_cafes,
         max_area_km2=max_area_km2,
+        include_cafes=include_cafes,
+        use_cache=True,
     )
 
+
+def _apply_area_data_to_state(area_data: AreaData, include_cafes: bool) -> AreaData:
+    """Simpan bundel AreaData beserta metadata dan hasil snapping restoran ke session_state."""
     max_snap_m = float(st.session_state["simulation_params"]["max_snap_distance_m"])
     snapped_restaurants: List[Dict[str, Any]] = []
 
@@ -151,7 +179,6 @@ def load_osm_area(
             max_snap_distance_m=None,  # Semua restoran OSM tetap dimuat; batas snap divalidasi saat routing
             source_crs=CRS_WGS84,
         )
-        # Tandai info apakah dalam batas snap default
         rest_dict = rest_obj.to_dict()
         rest_dict["within_default_snap"] = (
             rest_obj.snap_distance_m is not None and rest_obj.snap_distance_m <= max_snap_m
@@ -161,11 +188,15 @@ def load_osm_area(
     st.session_state["active_area_name"] = area_data.place_name
     st.session_state["active_area_display_name"] = area_data.display_name
     st.session_state["active_area_km2"] = area_data.area_km2
+    st.session_state["active_area_fetched_at"] = area_data.fetched_at
+    st.session_state["active_area_bounds"] = area_data.bounds_wgs84
+    st.session_state["active_area_source_type"] = area_data.source_type
     st.session_state["area_warning"] = area_data.area_warning
     st.session_state["active_polygon"] = area_data.polygon
     st.session_state["active_polygon_projected"] = area_data.polygon_projected
     st.session_state["road_graph"] = area_data.graph
     st.session_state["graph_crs"] = area_data.crs_metric
+    st.session_state["graph_summary"] = dict(area_data.graph_summary or {})
     st.session_state["network_type"] = area_data.network_type
     st.session_state["include_cafes"] = include_cafes
     st.session_state["restaurants"] = snapped_restaurants
@@ -184,6 +215,92 @@ def load_osm_area(
 
     reset_simulation_state(keep_area=True)
     return area_data
+
+
+def load_osm_area(
+    place_name: str,
+    network_type: str = DEFAULT_NETWORK_TYPE,
+    include_cafes: bool = False,
+    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+) -> AreaData:
+    """Muat wilayah operasional via geocoding nama wilayah dan simpan ke state."""
+    area_data = _cached_load_area(
+        place_name=place_name.strip(),
+        network_type=network_type,
+        include_cafes=include_cafes,
+        max_area_km2=max_area_km2,
+    )
+    return _apply_area_data_to_state(area_data, include_cafes=include_cafes)
+
+
+def load_osm_area_from_bbox(
+    min_lat: float,
+    max_lat: float,
+    min_lon: float,
+    max_lon: float,
+    area_label: str = "",
+    network_type: str = DEFAULT_NETWORK_TYPE,
+    include_cafes: bool = False,
+    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+) -> AreaData:
+    """Muat wilayah operasional via koordinat bounding box manual dan simpan ke state."""
+    area_data = _cached_load_area_from_bbox(
+        min_lat=round(float(min_lat), 6),
+        max_lat=round(float(max_lat), 6),
+        min_lon=round(float(min_lon), 6),
+        max_lon=round(float(max_lon), 6),
+        area_label=area_label.strip(),
+        network_type=network_type,
+        include_cafes=include_cafes,
+        max_area_km2=max_area_km2,
+    )
+    return _apply_area_data_to_state(area_data, include_cafes=include_cafes)
+
+
+def import_manual_restaurants_csv(csv_bytes: bytes) -> Tuple[int, List[str]]:
+    """Impor daftar restoran manual dari file CSV, validasi poligon, dan lakukan edge snapping."""
+    polygon = st.session_state.get("active_polygon")
+    graph = st.session_state.get("road_graph")
+
+    if polygon is None or graph is None:
+        return 0, ["Muat wilayah operasional terlebih dahulu sebelum mengimpor CSV."]
+
+    valid_rows, warnings = parse_manual_restaurants_csv(csv_bytes, polygon)
+    if not valid_rows:
+        return 0, warnings
+
+    existing = st.session_state["restaurants"]
+    existing_keys = {
+        (str(r.get("name", "")).strip().lower(), round(float(r["x"]), 5), round(float(r["y"]), 5))
+        for r in existing
+    }
+    added_count = 0
+
+    for item in valid_rows:
+        dedup_key = (item["name"].lower(), round(float(item["lon"]), 5), round(float(item["lat"]), 5))
+        if dedup_key in existing_keys:
+            warnings.append(f"'{item['name']}' dilewati: sudah ada pada daftar restoran aktif.")
+            continue
+
+        new_id = f"MAN_{len(existing) + 1:04d}"
+        rest = Restaurant(
+            restaurant_id=new_id,
+            name=item["name"],
+            x=float(item["lon"]),
+            y=float(item["lat"]),
+            source="manual",
+            amenity=item.get("amenity", "restaurant"),
+        )
+        snapped = snap_restaurant_to_graph(rest, graph=graph, source_crs=CRS_WGS84)
+        rest_dict = snapped.to_dict()
+        existing.append(rest_dict)
+        existing_keys.add(dedup_key)
+        added_count += 1
+
+        if st.session_state["selected_restaurant_id"] is None:
+            st.session_state["selected_restaurant_id"] = rest_dict["restaurant_id"]
+
+    return added_count, warnings
 
 
 def add_manual_restaurant(
