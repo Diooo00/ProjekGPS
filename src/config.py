@@ -38,8 +38,8 @@ CRS_WGS84: Final[str] = "EPSG:4326"
 CRS_FALLBACK_METRIC: Final[str] = "EPSG:3857"
 
 # === Batas Wilayah Operasional ===
-DEFAULT_MAX_AREA_KM2: Final[float] = 50.0
-WARNING_AREA_KM2: Final[float] = 25.0
+DEFAULT_MAX_AREA_KM2: Final[float] = float("inf")
+WARNING_AREA_KM2: Final[float] = float("inf")
 
 # === Parameter Default Simulasi & Routing ===
 DEFAULT_K_CANDIDATES: Final[int] = 25
