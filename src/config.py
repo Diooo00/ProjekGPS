@@ -40,6 +40,8 @@ CRS_FALLBACK_METRIC: Final[str] = "EPSG:3857"
 # === Batas Wilayah Operasional ===
 DEFAULT_MAX_AREA_KM2: Final[float] = 50.0
 WARNING_AREA_KM2: Final[float] = 25.0
+DEFAULT_SEARCH_RADIUS_KM: Final[float] = 1.5
+SEARCH_RADIUS_RANGE_KM: Final[tuple[float, float]] = (0.5, 3.0)
 
 # === Parameter Default Simulasi & Routing ===
 DEFAULT_K_CANDIDATES: Final[int] = 25

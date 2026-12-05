@@ -25,6 +25,7 @@ from src.config import (
     CRS_WGS84,
     DEFAULT_MAX_AREA_KM2,
     DEFAULT_NETWORK_TYPE,
+    DEFAULT_SEARCH_RADIUS_KM,
     OSM_OPTIONAL_AMENITIES,
     OSM_REQUEST_TIMEOUT_SEC,
     OSM_RESTAURANT_AMENITIES,
@@ -620,25 +621,191 @@ def parse_manual_restaurants_csv(
     return valid_records, warnings
 
 
+def create_radius_polygon(
+    center_lat: float,
+    center_lon: float,
+    radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
+) -> Polygon:
+    """Membentuk poligon area operasional (EPSG:4326) berbentuk lingkaran dari titik pusat & radius (km)."""
+    if not (
+        isinstance(center_lat, (int, float))
+        and isinstance(center_lon, (int, float))
+        and isinstance(radius_km, (int, float))
+        and math.isfinite(float(center_lat))
+        and math.isfinite(float(center_lon))
+        and math.isfinite(float(radius_km))
+    ):
+        raise AreaNotFoundError("Koordinat pusat dan radius harus berupa angka yang valid.")
+
+    lat = float(center_lat)
+    lon = float(center_lon)
+    rad_km = float(radius_km)
+
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        raise AreaNotFoundError("Koordinat pusat berada di luar rentang WGS84.")
+    if not (0.1 <= rad_km <= 10.0):
+        raise AreaNotFoundError("Radius area operasional harus berada antara 0,1 km hingga 10,0 km.")
+
+    pt_gdf = gpd.GeoDataFrame({"geometry": [Point(lon, lat)]}, crs=CRS_WGS84)
+    try:
+        utm_crs = pt_gdf.estimate_utm_crs()
+        projected_pt = pt_gdf.to_crs(utm_crs)
+    except Exception:
+        projected_pt = pt_gdf.to_crs(CRS_FALLBACK_METRIC)
+
+    buffered_wgs84 = projected_pt.geometry.buffer(rad_km * 1000.0, quad_segs=32).to_crs(CRS_WGS84).iloc[0]
+    if not buffered_wgs84.is_valid:
+        buffered_wgs84 = buffered_wgs84.buffer(0)
+    if not isinstance(buffered_wgs84, Polygon) or buffered_wgs84.is_empty:
+        raise AreaNotFoundError("Gagal membentuk poligon radius yang valid dari titik pusat.")
+    return buffered_wgs84
+
+
+def _geometry_centroid_wgs84(geom: Any) -> tuple[float, float]:
+    """Mengembalikan centroid (lat, lon) dalam WGS84 menggunakan proyeksi metrik."""
+    if isinstance(geom, Point):
+        return float(geom.y), float(geom.x)
+    gdf = gpd.GeoDataFrame({"geometry": [geom]}, crs=CRS_WGS84)
+    try:
+        utm_crs = gdf.estimate_utm_crs()
+        cent = gdf.to_crs(utm_crs).geometry.centroid.to_crs(CRS_WGS84).iloc[0]
+    except Exception:
+        cent = gdf.to_crs(CRS_FALLBACK_METRIC).geometry.centroid.to_crs(CRS_WGS84).iloc[0]
+    return float(cent.y), float(cent.x)
+
+
+def geocode_location_flexible(
+    place_name: str,
+    radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
+    max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+    force_radius: bool = False,
+) -> tuple[str, PolygonLike, str, Optional[str]]:
+    """Geocoding lokasi bebas (kawasan, kampus, jalan, kecamatan, atau kota).
+
+    - Jika OSM mengembalikan poligon administratif dengan luas <= max_area_km2 (dan force_radius=False),
+      poligon aslinya digunakan langsung.
+    - Jika OSM mengembalikan titik (Point/landmark/jalan) atau poligon terlalu luas (> max_area_km2)
+      atau force_radius=True, sistem membentuk poligon radius dari titik pusat lokasi.
+    """
+    cleaned = place_name.strip()
+    if not cleaned:
+        raise AreaNotFoundError("Nama lokasi tidak boleh kosong.")
+
+    # 1. Coba geocode_to_gdf untuk memperoleh poligon administratif bila tersedia
+    gdf = None
+    try:
+        gdf = ox.geocode_to_gdf(cleaned)
+    except (requests.exceptions.RequestException, TimeoutError) as exc:
+        raise OSMConnectionError(
+            f"Gagal menghubungi layanan Nominatim/OSM untuk '{cleaned}'. "
+            "Periksa koneksi internet atau coba beberapa saat lagi."
+        ) from exc
+    except Exception as exc:
+        msg = str(exc).lower()
+        if any(k in msg for k in ("connection", "timeout", "timed out", "http", "429", "504")):
+            raise OSMConnectionError(
+                f"Terjadi gangguan koneksi/rate-limit saat geocoding '{cleaned}': {exc}"
+            ) from exc
+        # Bukan gangguan jaringan: kemungkinan hasil berupa titik/landmark -> lanjut ke fallback ox.geocode
+        logger.info("geocode_to_gdf tidak mengembalikan poligon untuk '%s', mencoba fallback titik.", cleaned)
+
+    if gdf is not None and not gdf.empty:
+        geom = gdf.geometry.iloc[0]
+        display_name = (
+            str(gdf["display_name"].iloc[0])
+            if "display_name" in gdf.columns and pd.notna(gdf["display_name"].iloc[0])
+            else cleaned
+        )
+        if geom is not None and not geom.is_empty:
+            if isinstance(geom, (Polygon, MultiPolygon)):
+                if not geom.is_valid:
+                    geom = geom.buffer(0)
+                area_km2 = _calculate_polygon_area_km2(geom)
+                if not force_radius and 0 < area_km2 <= max_area_km2:
+                    return display_name, geom, "place_name", None
+
+                center_lat, center_lon = _geometry_centroid_wgs84(geom)
+                radius_poly = create_radius_polygon(center_lat, center_lon, radius_km=radius_km)
+                if force_radius:
+                    note = (
+                        f"Mode radius aktif: area operasional dibentuk dengan radius {radius_km:.2f} km "
+                        f"dari pusat '{cleaned}' ({center_lat:.5f}, {center_lon:.5f})."
+                    )
+                else:
+                    note = (
+                        f"Wilayah '{cleaned}' memiliki luas {area_km2:.1f} km² (melebihi batas aman "
+                        f"{max_area_km2:.0f} km²). Sistem otomatis menggunakan area radius {radius_km:.2f} km "
+                        f"dari titik pusatnya ({center_lat:.5f}, {center_lon:.5f})."
+                    )
+                return f"{display_name} [Radius {radius_km:.2f} km]", radius_poly, "radius", note
+
+            # Geometri berupa Point / LineString -> bentuk poligon radius
+            center_lat, center_lon = _geometry_centroid_wgs84(geom)
+            radius_poly = create_radius_polygon(center_lat, center_lon, radius_km=radius_km)
+            note = (
+                f"Lokasi '{cleaned}' ditemukan sebagai titik/garis ({center_lat:.5f}, {center_lon:.5f}) "
+                f"dan dibentuk menjadi area operasional radius {radius_km:.2f} km."
+            )
+            return f"{display_name} [Radius {radius_km:.2f} km]", radius_poly, "radius", note
+
+    # 2. Fallback: ox.geocode untuk pencarian landmark, kampus, jalan, kawasan (mengembalikan (lat, lon))
+    try:
+        center_lat, center_lon = ox.geocode(cleaned)
+    except (requests.exceptions.RequestException, TimeoutError) as exc:
+        raise OSMConnectionError(
+            f"Gagal menghubungi layanan Nominatim/OSM untuk '{cleaned}'. "
+            "Periksa koneksi internet atau coba beberapa saat lagi."
+        ) from exc
+    except Exception as exc:
+        msg = str(exc).lower()
+        if any(k in msg for k in ("connection", "timeout", "timed out", "http", "429", "504")):
+            raise OSMConnectionError(
+                f"Terjadi gangguan koneksi/rate-limit saat geocoding '{cleaned}': {exc}"
+            ) from exc
+        raise AreaNotFoundError(
+            f"Lokasi '{cleaned}' tidak ditemukan di OpenStreetMap. "
+            "Coba tambahkan nama kota/provinsi (contoh: 'Malioboro, Yogyakarta' atau 'Kampus UGM, Yogyakarta')."
+        ) from exc
+
+    radius_poly = create_radius_polygon(float(center_lat), float(center_lon), radius_km=radius_km)
+    note = (
+        f"Lokasi '{cleaned}' ditemukan pada koordinat ({float(center_lat):.5f}, {float(center_lon):.5f}) "
+        f"dan dibentuk menjadi area operasional radius {radius_km:.2f} km."
+    )
+    return f"{cleaned} [Radius {radius_km:.2f} km]", radius_poly, "radius", note
+
+
 def load_operational_area(
     place_name: str,
     network_type: str = DEFAULT_NETWORK_TYPE,
     max_area_km2: float = DEFAULT_MAX_AREA_KM2,
     include_cafes: bool = False,
     use_cache: bool = True,
+    radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
+    force_radius: bool = False,
 ) -> AreaData:
-    """Pipeline lengkap pemuatan wilayah operasional dari OpenStreetMap (via geocoding nama wilayah)."""
+    """Pipeline lengkap pemuatan wilayah operasional dari OpenStreetMap (poligon atau radius bebas)."""
     configure_osmnx(use_cache=use_cache)
-    display_name, polygon_wgs84 = geocode_area(place_name)
-    return _build_area_data_from_polygon(
+    display_name, polygon_wgs84, source_type, info_note = geocode_location_flexible(
+        place_name=place_name,
+        radius_km=radius_km,
+        max_area_km2=max_area_km2,
+        force_radius=force_radius,
+    )
+    area_data = _build_area_data_from_polygon(
         place_name=place_name,
         display_name=display_name,
         polygon_wgs84=polygon_wgs84,
-        source_type="place_name",
+        source_type=source_type,
         network_type=network_type,
         max_area_km2=max_area_km2,
         include_cafes=include_cafes,
     )
+    if info_note:
+        area_data.area_warning = (
+            f"{info_note} {area_data.area_warning}" if area_data.area_warning else info_note
+        )
+    return area_data
 
 
 def load_operational_area_from_bbox(

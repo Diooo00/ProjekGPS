@@ -19,6 +19,11 @@ from src.config import (
     DEFAULT_MIN_SEPARATION_M,
     DEFAULT_NETWORK_TYPE,
     DEFAULT_RANDOM_SEED,
+    DEFAULT_SEARCH_RADIUS_KM,
+)
+from src.metrics import (
+    build_metrics_dataframe,
+    compute_route_metrics,
 )
 from src.osm_service import (
     AreaData,
@@ -50,6 +55,8 @@ def init_session_state() -> None:
         "active_area_fetched_at": "",
         "active_area_bounds": None,
         "active_area_source_type": "",
+        "search_radius_km": DEFAULT_SEARCH_RADIUS_KM,
+        "force_radius": False,
         "area_warning": None,
         "active_polygon": None,
         "active_polygon_projected": None,
@@ -131,6 +138,8 @@ def _cached_load_area(
     network_type: str,
     include_cafes: bool,
     max_area_km2: float,
+    radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
+    force_radius: bool = False,
 ) -> AreaData:
     """Cache hasil pemuatan area OSM agar tidak mengunduh ulang pada area & parameter sama."""
     return load_operational_area(
@@ -139,6 +148,8 @@ def _cached_load_area(
         max_area_km2=max_area_km2,
         include_cafes=include_cafes,
         use_cache=True,
+        radius_km=radius_km,
+        force_radius=force_radius,
     )
 
 
@@ -222,14 +233,20 @@ def load_osm_area(
     network_type: str = DEFAULT_NETWORK_TYPE,
     include_cafes: bool = False,
     max_area_km2: float = DEFAULT_MAX_AREA_KM2,
+    radius_km: float = DEFAULT_SEARCH_RADIUS_KM,
+    force_radius: bool = False,
 ) -> AreaData:
-    """Muat wilayah operasional via geocoding nama wilayah dan simpan ke state."""
+    """Muat wilayah operasional via pencarian lokasi bebas (poligon atau radius) dan simpan ke state."""
     area_data = _cached_load_area(
         place_name=place_name.strip(),
         network_type=network_type,
         include_cafes=include_cafes,
         max_area_km2=max_area_km2,
+        radius_km=round(float(radius_km), 2),
+        force_radius=bool(force_radius),
     )
+    st.session_state["search_radius_km"] = round(float(radius_km), 2)
+    st.session_state["force_radius"] = bool(force_radius)
     return _apply_area_data_to_state(area_data, include_cafes=include_cafes)
 
 
@@ -366,31 +383,17 @@ def get_active_customer() -> Optional[Dict[str, Any]]:
     return None
 
 
-def build_route_comparison_table(route_results: List[Dict[str, Any]]) -> pd.DataFrame:
-    """Susun DataFrame perbandingan metrik rute utama vs rute alternatif."""
-    rows = []
-    for idx, route in enumerate(route_results):
-        is_primary = route.get("route_type") == "utama"
-        dist_m = float(route.get("total_distance_m", 0.0))
-        dist_km = float(route.get("total_distance_km", dist_m / 1000.0))
-        detour_m = float(route.get("detour_distance_m", 0.0))
-        detour_pct = float(route.get("detour_percentage", 0.0))
-        overlap_ratio = float(route.get("edge_overlap_ratio", 1.0 if is_primary else 0.0))
-
-        default_name = "Rute Utama (Dijkstra)" if is_primary else f"Alternatif #{idx}"
-        rows.append(
-            {
-                "ID Rute": route.get("route_id", f"route_{idx}"),
-                "Nama Rute": route.get("route_name") or default_name,
-                "Jenis": "Utama" if is_primary else "Alternatif",
-                "Jarak (m)": round(dist_m, 1),
-                "Jarak (km)": round(dist_km, 3),
-                "Detour (m)": round(detour_m, 1),
-                "Detour (%)": round(detour_pct, 2),
-                "Overlap (%)": round(overlap_ratio * 100.0, 1),
-                "Jumlah Edge": int(route.get("edge_count", len(route.get("edge_path", [])))),
-                "Jumlah Node": int(route.get("node_count", len(route.get("node_path", [])))),
-                "Status": str(route.get("validation_status", "valid")).upper(),
-            }
-        )
-    return pd.DataFrame(rows)
+def build_route_comparison_table(
+    route_results: List[Dict[str, Any]],
+    active_order: Optional[Dict[str, Any]] = None,
+) -> pd.DataFrame:
+    """Susun DataFrame perbandingan metrik rute utama vs rute alternatif via src/metrics.py."""
+    meta = (active_order or {}).get("metadata", {}) if isinstance(active_order, dict) else {}
+    origin_snap = float(meta.get("restaurant_snap_distance_m") or 0.0)
+    dest_snap = float(meta.get("customer_snap_distance_m") or 0.0)
+    metrics_list = compute_route_metrics(
+        route_results=route_results,
+        origin_snap_distance_m=origin_snap,
+        destination_snap_distance_m=dest_snap,
+    )
+    return build_metrics_dataframe(metrics_list)
