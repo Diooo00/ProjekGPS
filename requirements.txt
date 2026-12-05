@@ -1,0 +1,19 @@
+# Framework Web & Visualisasi Peta
+streamlit>=1.38.0,<2.0.0
+folium>=0.17.0,<1.0.0
+streamlit-folium>=0.22.0,<1.0.0
+
+# Pemrosesan OpenStreetMap, Graf, & Geospasial
+osmnx>=2.0.0,<3.0.0
+networkx>=3.2.1,<4.0.0
+geopandas>=1.0.0,<2.0.0
+shapely>=2.0.4,<3.0.0
+pyproj>=3.6.1,<4.0.0
+scipy>=1.11.4,<2.0.0
+
+# Pengolahan Data Numerik & Tabular
+pandas>=2.2.0,<3.0.0
+numpy>=1.26.4,<3.0.0
+
+# Pengujian Otomatis
+pytest>=8.2.0,<9.0.0

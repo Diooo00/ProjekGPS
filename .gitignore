@@ -1,0 +1,34 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Pytest & coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Cache OSMnx & data sementara
+cache/
+data/*.graphml
+data/*.geojson
+data/*.gpkg
+data/*.json
+data/*.csv
+!data/.gitkeep
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Streamlit secrets lokal
+.streamlit/secrets.toml
