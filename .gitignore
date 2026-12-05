@@ -17,6 +17,7 @@ htmlcov/
 
 # Cache OSMnx & data sementara
 cache/
+data/osm_cache/
 data/*.graphml
 data/*.geojson
 data/*.gpkg

@@ -222,7 +222,11 @@ def test_load_operational_area_returns_area_data_offline(
         crs=CRS_WGS84,
     )
     monkeypatch.setattr(osm_service, "configure_osmnx", lambda **_kwargs: None)
-    monkeypatch.setattr(osm_service, "geocode_area", lambda _name: ("Area Uji", sample_polygon))
+    monkeypatch.setattr(
+        osm_service,
+        "geocode_location_flexible",
+        lambda *_args, **_kwargs: ("Area Uji", sample_polygon, "place_name", None),
+    )
     monkeypatch.setattr(osm_service, "_calculate_polygon_area_km2", lambda _polygon: 2.0)
     monkeypatch.setattr(osm_service, "fetch_road_graph", lambda *_args, **_kwargs: graph)
     monkeypatch.setattr(osm_service, "fetch_restaurants", lambda *_args, **_kwargs: empty_restaurants)
@@ -242,7 +246,11 @@ def test_load_operational_area_validates_area_before_downloads(
 ) -> None:
     downloaded: list[str] = []
     monkeypatch.setattr(osm_service, "configure_osmnx", lambda **_kwargs: None)
-    monkeypatch.setattr(osm_service, "geocode_area", lambda _name: ("Area Uji", sample_polygon))
+    monkeypatch.setattr(
+        osm_service,
+        "geocode_location_flexible",
+        lambda *_args, **_kwargs: ("Area Uji", sample_polygon, "place_name", None),
+    )
     monkeypatch.setattr(osm_service, "_calculate_polygon_area_km2", lambda _polygon: 50.01)
     monkeypatch.setattr(
         osm_service,
@@ -263,7 +271,11 @@ def test_load_operational_area_rejects_invalid_maximum_before_geocoding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     geocoded: list[bool] = []
-    monkeypatch.setattr(osm_service, "geocode_area", lambda _name: geocoded.append(True))
+    monkeypatch.setattr(
+        osm_service,
+        "geocode_location_flexible",
+        lambda *_args, **_kwargs: geocoded.append(True),
+    )
     with pytest.raises(ValueError, match="max_area_km2"):
         load_operational_area("Area Uji", max_area_km2=math.inf)
     assert geocoded == []

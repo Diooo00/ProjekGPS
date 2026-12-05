@@ -785,6 +785,7 @@ def load_operational_area(
     force_radius: bool = False,
 ) -> AreaData:
     """Pipeline lengkap pemuatan wilayah operasional dari OpenStreetMap (poligon atau radius bebas)."""
+    max_area_km2 = _validate_max_area_km2(max_area_km2)
     configure_osmnx(use_cache=use_cache)
     display_name, polygon_wgs84, source_type, info_note = geocode_location_flexible(
         place_name=place_name,
@@ -820,6 +821,7 @@ def load_operational_area_from_bbox(
     use_cache: bool = True,
 ) -> AreaData:
     """Pipeline lengkap pemuatan wilayah operasional dari koordinat bounding box manual (WGS84)."""
+    max_area_km2 = _validate_max_area_km2(max_area_km2)
     configure_osmnx(use_cache=use_cache)
     polygon_wgs84 = create_bbox_polygon(
         min_lat=min_lat,
