@@ -14,6 +14,8 @@ from src.config import CRS_WGS84
 from src.osm_service import (
     AreaNotFoundError,
     create_bbox_polygon,
+    create_radius_polygon,
+    geocode_location_flexible,
     load_operational_area_from_bbox,
     parse_manual_restaurants_csv,
 )
@@ -175,6 +177,55 @@ class TestGapFixes(unittest.TestCase):
         for cust in gen["customers"]:
             self.assertTrue(cust.is_valid)
             self.assertNotEqual(cust.original_coords, (rest.x, rest.y))
+
+    def test_5_flexible_location_search_landmark_and_large_city(self) -> None:
+        # a) create_radius_polygon valid & invalid
+        r_poly = create_radius_polygon(center_lat=-7.7926, center_lon=110.3658, radius_km=1.5)
+        self.assertTrue(r_poly.is_valid)
+        self.assertFalse(r_poly.is_empty)
+
+        with self.assertRaises(AreaNotFoundError):
+            create_radius_polygon(center_lat=-7.7926, center_lon=110.3658, radius_km=0.01)
+
+        # b) Landmark / Point fallback via ox.geocode saat geocode_to_gdf gagal mengembalikan poligon
+        with (
+            patch.object(osm_service.ox, "geocode_to_gdf", side_effect=TypeError("Not a polygon")),
+            patch.object(osm_service.ox, "geocode", return_value=(-7.7713, 110.3775)),
+        ):
+            disp, poly, src_type, note = geocode_location_flexible("Kampus UGM", radius_km=1.5)
+        self.assertEqual(src_type, "radius")
+        self.assertIn("Radius 1.50 km", disp)
+        self.assertTrue(poly.is_valid)
+        self.assertIsNotNone(note)
+
+        # c) Kota besar (> 50 km2) otomatis dikonversi menjadi poligon radius dari centroid
+        huge_poly = box(110.0, -8.5, 111.0, -7.5)
+        huge_gdf = gpd.GeoDataFrame(
+            {"display_name": ["Kota Besar Uji"]},
+            geometry=[huge_poly],
+            crs=CRS_WGS84,
+        )
+        with patch.object(osm_service.ox, "geocode_to_gdf", return_value=huge_gdf):
+            disp2, poly2, src_type2, note2 = geocode_location_flexible("Kota Besar Uji", radius_km=2.0)
+        self.assertEqual(src_type2, "radius")
+        self.assertIn("Radius 2.00 km", disp2)
+        self.assertTrue(poly2.is_valid)
+        self.assertIn("melebihi batas aman", note2 or "")
+
+        # d) Poligon kecil (<= 50 km2) dipertahankan bila force_radius=False, dan jadi radius bila force_radius=True
+        small_poly = box(110.365, -7.790, 110.376, -7.779)
+        small_gdf = gpd.GeoDataFrame(
+            {"display_name": ["Kecamatan Uji"]},
+            geometry=[small_poly],
+            crs=CRS_WGS84,
+        )
+        with patch.object(osm_service.ox, "geocode_to_gdf", return_value=small_gdf):
+            _, _, src_type3, note3 = geocode_location_flexible("Kecamatan Uji", radius_km=1.0, force_radius=False)
+            _, _, src_type4, note4 = geocode_location_flexible("Kecamatan Uji", radius_km=1.0, force_radius=True)
+        self.assertEqual(src_type3, "place_name")
+        self.assertIsNone(note3)
+        self.assertEqual(src_type4, "radius")
+        self.assertIsNotNone(note4)
 
 
 if __name__ == "__main__":

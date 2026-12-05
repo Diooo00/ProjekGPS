@@ -12,17 +12,28 @@ from src.config import (
     CRS_WGS84,
     CUSTOMER_COUNT_RANGE,
     DEFAULT_MIN_SEPARATION_M,
+    DEFAULT_SEARCH_RADIUS_KM,
     DETOUR_RATIO_RANGE,
     EDGE_OVERLAP_RANGE,
     K_CANDIDATES_RANGE,
     MAX_ALTERNATIVES_RANGE,
     MIN_SEPARATION_RANGE_M,
+    SEARCH_RADIUS_RANGE_KM,
     SNAP_DISTANCE_RANGE_M,
 )
 from src.map_visualization import (
     MapLayerConfig,
     extract_validated_map_click,
     render_delivery_map,
+)
+from src.metrics import (
+    OVERLAP_DEFINITION_NOTE,
+    SNAP_SEPARATION_NOTE,
+    build_distance_chart_dataframe,
+    build_metrics_dataframe,
+    build_tradeoff_chart_dataframe,
+    compute_route_metrics,
+    generate_neutral_summary,
 )
 from src.osm_service import OSMServiceError
 from src.simulation import (
@@ -91,11 +102,13 @@ def render_dashboard_page() -> None:
         if graph_status["loaded"]:
             g_sum = st.session_state.get("graph_summary") or {}
             fetched_at = st.session_state.get("active_area_fetched_at") or "-"
-            src_type = (
-                "Bounding Box Manual"
-                if st.session_state.get("active_area_source_type") == "bbox"
-                else "Geocoding Nama Wilayah"
-            )
+            raw_src_type = st.session_state.get("active_area_source_type")
+            if raw_src_type == "bbox":
+                src_type = "Bounding Box Manual"
+            elif raw_src_type == "radius":
+                src_type = "Radius Sekitar Lokasi"
+            else:
+                src_type = "Poligon Administratif OSM"
             st.success(graph_status["message"])
             st.write(
                 f"- **Luas wilayah:** {st.session_state['active_area_km2']:.2f} km² ({src_type})\n"
@@ -115,7 +128,31 @@ def render_dashboard_page() -> None:
 
     if routes:
         st.markdown("#### Ringkasan Hasil Rute Terakhir")
-        st.dataframe(build_route_comparison_table(routes), use_container_width=True, hide_index=True)
+        active_order = st.session_state.get("active_order") or {}
+        meta = active_order.get("metadata", {}) if isinstance(active_order, dict) else {}
+        dash_metrics = compute_route_metrics(
+            route_results=routes,
+            origin_snap_distance_m=float(meta.get("restaurant_snap_distance_m") or 0.0),
+            destination_snap_distance_m=float(meta.get("customer_snap_distance_m") or 0.0),
+        )
+        primary_m = dash_metrics[0]
+        alts_m = [m for m in dash_metrics if m.route_type == "alternatif"]
+        dk1, dk2, dk3 = st.columns(3)
+        dk1.metric("Jarak Rute Utama", f"{primary_m.network_distance_km:.3f} km")
+        if alts_m:
+            best_alt = min(alts_m, key=lambda m: m.network_distance_m)
+            dk2.metric("Alternatif Terpendek", f"{best_alt.network_distance_km:.3f} km")
+            dk3.metric("Detour Terkecil", f"+{best_alt.detour_percentage:.2f}%")
+        else:
+            dk2.metric("Alternatif Terpendek", "-")
+            dk3.metric("Detour Terkecil", "-")
+
+        st.dataframe(
+            build_metrics_dataframe(dash_metrics),
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.info(generate_neutral_summary(dash_metrics))
 
 
 # ---------------------------------------------------------------------------
@@ -130,18 +167,33 @@ def render_data_area_page() -> None:
     with col_form:
         input_mode = st.radio(
             "Metode Pemilihan Wilayah",
-            options=["Pencarian Nama Wilayah (Geocoding OSM)", "Bounding Box Manual (Koordinat WGS84)"],
+            options=["Pencarian Lokasi Bebas (OSM + Radius)", "Bounding Box Manual (Koordinat WGS84)"],
             horizontal=True,
             key="area_input_mode_radio",
         )
 
-        if input_mode == "Pencarian Nama Wilayah (Geocoding OSM)":
+        if input_mode == "Pencarian Lokasi Bebas (OSM + Radius)":
             with st.form("load_area_form", clear_on_submit=False):
-                st.markdown("##### Muat Wilayah dari OpenStreetMap")
+                st.markdown("##### Cari Lokasi dari OpenStreetMap")
                 place_input = st.text_input(
-                    "Nama Wilayah (Geocoding OSM)",
-                    value=st.session_state["active_area_name"] or "Gondokusuman, Yogyakarta, Indonesia",
-                    placeholder="Contoh: Gondokusuman, Yogyakarta, Indonesia",
+                    "Nama Lokasi (Kawasan, Kampus, Jalan, Kecamatan, atau Kota)",
+                    value=st.session_state["active_area_name"] or "Malioboro, Yogyakarta",
+                    placeholder="Contoh: Malioboro Yogyakarta, Kampus UGM, Alun-Alun Bandung, Gondokusuman",
+                )
+                radius_km = st.slider(
+                    "Radius Area Operasional (km)",
+                    min_value=float(SEARCH_RADIUS_RANGE_KM[0]),
+                    max_value=float(SEARCH_RADIUS_RANGE_KM[1]),
+                    value=float(st.session_state.get("search_radius_km", DEFAULT_SEARCH_RADIUS_KM)),
+                    step=0.25,
+                    help=(
+                        "Otomatis dipakai jika lokasi berupa titik/tempat/jalan atau poligon kota terlalu luas (> 50 km²). "
+                        "Centang opsi di bawah jika ingin selalu memakai radius."
+                    ),
+                )
+                force_radius = st.checkbox(
+                    "Selalu gunakan radius sekitar titik pusat (abaikan batas poligon administratif)",
+                    value=bool(st.session_state.get("force_radius", False)),
                 )
                 c_net, c_cafe = st.columns([1, 1])
                 with c_net:
@@ -164,7 +216,7 @@ def render_data_area_page() -> None:
 
             if submit_load:
                 if not place_input.strip():
-                    st.error("Nama wilayah tidak boleh kosong.")
+                    st.error("Nama lokasi tidak boleh kosong.")
                 else:
                     with st.spinner(f"Mengunduh graf jaringan jalan & POI restoran untuk '{place_input}'..."):
                         try:
@@ -172,10 +224,12 @@ def render_data_area_page() -> None:
                                 place_name=place_input,
                                 network_type=net_type,
                                 include_cafes=include_cafes,
+                                radius_km=float(radius_km),
+                                force_radius=bool(force_radius),
                             )
                             st.success(st.session_state["graph_status"]["message"])
                             if st.session_state.get("area_warning"):
-                                st.warning(st.session_state["area_warning"])
+                                st.info(st.session_state["area_warning"])
                         except OSMServiceError as exc:
                             logger.warning("OSMServiceError saat memuat wilayah '%s': %s", place_input, exc)
                             st.error(str(exc))
@@ -183,7 +237,7 @@ def render_data_area_page() -> None:
                             logger.exception("Kesalahan tidak terduga saat memuat wilayah '%s'.", place_input)
                             st.error(
                                 "Terjadi kendala saat memuat data wilayah dari OpenStreetMap. "
-                                "Periksa koneksi internet atau coba wilayah lain."
+                                "Periksa koneksi internet atau coba lokasi lain."
                             )
         else:
             existing_bounds = st.session_state.get("active_area_bounds") or (110.365, -7.790, 110.385, -7.775)
@@ -690,27 +744,53 @@ def render_simulation_page() -> None:
                     else:
                         st.warning(cust.rejection_reason or "Titik klik terlalu jauh dari jaringan jalan.")
 
-        # Ringkasan Metrik & Tabel Perbandingan
+        # Ringkasan Metrik, Visualisasi Ringkas, & Interpretasi Hasil (Prompt 10)
         if route_results:
-            st.markdown("#### Perbandingan Metrik Rute")
-            primary = route_results[0]
+            st.markdown("#### Perbandingan Metrik & Analisis Efisiensi Rute")
             active_order = st.session_state["active_order"] or {}
-            meta = active_order.get("metadata", {})
+            meta = active_order.get("metadata", {}) if isinstance(active_order, dict) else {}
+            origin_snap_m = float(meta.get("restaurant_snap_distance_m") or 0.0)
+            dest_snap_m = float(meta.get("customer_snap_distance_m") or 0.0)
+
+            metrics_list = compute_route_metrics(
+                route_results=route_results,
+                origin_snap_distance_m=origin_snap_m,
+                destination_snap_distance_m=dest_snap_m,
+            )
+            primary_m = metrics_list[0]
+            alts_m = [m for m in metrics_list if m.route_type == "alternatif"]
 
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Jarak Rute Utama", f"{float(primary.get('total_distance_km', 0.0)):.2f} km")
-            k2.metric("Rute Alternatif", f"{len(route_results) - 1}")
-            k3.metric("Snap Restoran", f"{float(meta.get('restaurant_snap_distance_m') or 0.0):.1f} m")
-            k4.metric("Snap Pelanggan", f"{float(meta.get('customer_snap_distance_m') or 0.0):.1f} m")
+            k1.metric("Jarak Rute Utama", f"{primary_m.network_distance_km:.3f} km")
+            k2.metric("Rute Alternatif Valid", f"{len(alts_m)}")
+            k3.metric("Snap Restoran (Terpisah)", f"{primary_m.origin_snap_distance_m:.1f} m")
+            k4.metric("Snap Pelanggan (Terpisah)", f"{primary_m.destination_snap_distance_m:.1f} m")
 
-            df_routes = build_route_comparison_table(route_results)
+            df_routes = build_metrics_dataframe(metrics_list)
             st.dataframe(df_routes, use_container_width=True, hide_index=True)
 
-            if len(route_results) == 1:
-                st.info(
-                    "Hanya rute utama yang memenuhi kriteria saat ini. "
-                    "Naikkan **Batas Maks. Detour Ratio**, **Batas Maks. Edge Overlap**, "
-                    "atau **Jumlah Kandidat Yen (K)** jika ingin mencari lebih banyak alternatif."
+            st.caption(f"{SNAP_SEPARATION_NOTE}  \n{OVERLAP_DEFINITION_NOTE}")
+
+            # Visualisasi ringkas perbandingan jarak dan trade-off alternatif
+            ch1, ch2 = st.columns(2)
+            with ch1:
+                st.markdown("##### Perbandingan Jarak Jaringan (km)")
+                st.bar_chart(build_distance_chart_dataframe(metrics_list))
+            with ch2:
+                st.markdown("##### Detour (%) vs Edge Overlap (%) Alternatif")
+                if alts_m:
+                    st.bar_chart(build_tradeoff_chart_dataframe(metrics_list))
+                else:
+                    st.info("Belum ada rute alternatif untuk dibandingkan.")
+
+            # Kesimpulan interpretasi netral
+            st.markdown("##### Interpretasi Hasil")
+            st.info(generate_neutral_summary(metrics_list))
+
+            if not alts_m:
+                st.caption(
+                    "Tip: Naikkan Batas Maks. Detour Ratio, Batas Maks. Edge Overlap, "
+                    "atau Jumlah Kandidat Yen (K) bila ingin mengeksplorasi alternatif tambahan."
                 )
 
 
