@@ -1,840 +1,901 @@
+"""Modul domain simulasi pengantaran makanan berbasis Edge Snapping dan Graf Berarah.
+
+Kontrak CRS terpadu:
+- Koordinat publik (Restaurant.x/y, CustomerPoint.original_coords, snapped_coords,
+  dan geometry rute pada DeliveryOrder) selalu disimpan dalam `source_crs` (default EPSG:4326).
+- Operasi spasial presisi (proyeksi ortogonal edge snapping, jarak snap dalam meter,
+  dan virtual split node) dilakukan pada CRS metrik milik `graph` (`graph.graph["crs"]`).
+"""
+
 from __future__ import annotations
 
 import math
 import random
+import uuid
+import weakref
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import networkx as nx
-from shapely.geometry import MultiPolygon, Point, Polygon
+from pyproj import CRS, Transformer
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
+from shapely.ops import substring
+from shapely.strtree import STRtree
 
-try:
-    from src.route_engine import calculate_routes as default_calculate_routes
-except ImportError:  # Fallback bila dijalankan di luar root package
-    try:
-        from route_engine import calculate_routes as default_calculate_routes
-    except ImportError:
-        default_calculate_routes = None  # type: ignore[assignment]
+from src.config import (
+    CRS_WGS84,
+    DEFAULT_K_CANDIDATES,
+    DEFAULT_MAX_ALTERNATIVES,
+    DEFAULT_MAX_DETOUR_RATIO,
+    DEFAULT_MAX_EDGE_OVERLAP_RATIO,
+    DEFAULT_MAX_SAMPLING_ATTEMPTS,
+    DEFAULT_MAX_SNAP_DISTANCE_M,
+    REVERSE_EDGE_MATCH_TOLERANCE_M,
+    SNAP_ENDPOINT_EPSILON_M,
+)
+from src.route_engine import RouteEngineError, RouteResult, calculate_routes
 
-
-CoordinateMode = Literal["auto", "geographic", "projected"]
 PolygonLike = Union[Polygon, MultiPolygon, Sequence[Tuple[float, float]]]
 
 
 # ---------------------------------------------------------------------------
-# Struktur Data Ringan (Aman untuk Session State & JSON)
+# Model Data Domain
 # ---------------------------------------------------------------------------
+
+def _normalize_source(raw: Any) -> Literal["osm", "manual"]:
+    return "osm" if str(raw).strip().lower() == "osm" else "manual"
+
+
+def _to_tuple_2(val: Any) -> Optional[Tuple[float, float]]:
+    if val is None or len(val) < 2:
+        return None
+    return (float(val[0]), float(val[1]))
+
+
+def _to_edge_tuple(val: Any) -> Optional[Tuple[Any, Any, Any]]:
+    if val is None or len(val) < 3:
+        return None
+    return (val[0], val[1], val[2])
+
 
 @dataclass
 class Restaurant:
     restaurant_id: str
     name: str
-    x: Optional[float] = None  # longitude (geographic) atau easting (projected)
-    y: Optional[float] = None  # latitude (geographic) atau northing (projected)
+    x: float  # lon (EPSG:4326)
+    y: float  # lat (EPSG:4326)
     source: Literal["osm", "manual"] = "manual"
+    amenity: str = "restaurant"
     snapped_node: Optional[Any] = None
+    snapped_edge: Optional[Tuple[Any, Any, Any]] = None
     snapped_coords: Optional[Tuple[float, float]] = None
+    snapped_projected_coords: Optional[Tuple[float, float]] = None
     snap_distance_m: Optional[float] = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def has_valid_coordinates(self) -> bool:
-        return (
-            self.x is not None
-            and self.y is not None
-            and math.isfinite(self.x)
-            and math.isfinite(self.y)
-        )
+    snap_position_m: Optional[float] = None
+    is_valid: bool = True
+    status: str = "valid"
+    rejection_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["lon"] = self.x
+        data["lat"] = self.y
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Union["Restaurant", Dict[str, Any]]) -> "Restaurant":
+        if isinstance(data, cls):
+            return data
+        rx = data.get("x", data.get("lon"))
+        ry = data.get("y", data.get("lat"))
+        if rx is None or ry is None:
+            raise ValueError("Data restoran tidak memiliki koordinat x/y atau lon/lat.")
+        return cls(
+            restaurant_id=str(data.get("restaurant_id") or f"REST_{uuid.uuid4().hex[:6].upper()}"),
+            name=str(data.get("name") or "Restoran"),
+            x=float(rx),
+            y=float(ry),
+            source=_normalize_source(data.get("source", "manual")),
+            amenity=str(data.get("amenity") or "restaurant"),
+            snapped_node=data.get("snapped_node"),
+            snapped_edge=_to_edge_tuple(data.get("snapped_edge")),
+            snapped_coords=_to_tuple_2(data.get("snapped_coords")),
+            snapped_projected_coords=_to_tuple_2(data.get("snapped_projected_coords")),
+            snap_distance_m=(
+                float(data["snap_distance_m"]) if data.get("snap_distance_m") is not None else None
+            ),
+            snap_position_m=(
+                float(data["snap_position_m"]) if data.get("snap_position_m") is not None else None
+            ),
+            is_valid=bool(data.get("is_valid", True)),
+            status=str(data.get("status") or "valid"),
+            rejection_reason=data.get("rejection_reason"),
+        )
 
 
 @dataclass
 class CustomerPoint:
     customer_id: str
-    original_coords: Tuple[float, float]
-    snapped_coords: Optional[Tuple[float, float]]
-    snapped_node: Optional[Any]
-    snap_distance_m: Optional[float]
-    timestamp: str
-    status: Literal[
-        "valid",
-        "outside_polygon",
-        "snap_failed",
-        "too_far_from_road",
-        "identical_to_restaurant",
-        "too_close_to_restaurant",
-        "too_close_to_other_customer",
-    ]
-    reason: Optional[str] = None
-
-    @property
-    def is_valid(self) -> bool:
-        return self.status == "valid"
+    original_coords: Tuple[float, float]  # (lon, lat) EPSG:4326
+    snapped_node: Optional[Any] = None
+    snapped_edge: Optional[Tuple[Any, Any, Any]] = None
+    snapped_coords: Optional[Tuple[float, float]] = None
+    snapped_projected_coords: Optional[Tuple[float, float]] = None
+    snap_distance_m: Optional[float] = None
+    snap_position_m: Optional[float] = None
+    is_valid: bool = False
+    status: str = "pending"  # "valid" | "rejected_outside_polygon" | "rejected_too_far_from_road" | "rejected_no_graph"
+    rejection_reason: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
-
-@dataclass
-class CustomerGenerationResult:
-    customers: List[CustomerPoint]
-    requested_count: int
-    attempts_used: int
-    max_attempts: int
-    rejected_count: int
-    rejection_reasons: Dict[str, int]
-    seed: Optional[int]
-    timestamp: str
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "customers": [c.to_dict() for c in self.customers],
-            "requested_count": self.requested_count,
-            "attempts_used": self.attempts_used,
-            "max_attempts": self.max_attempts,
-            "rejected_count": self.rejected_count,
-            "rejection_reasons": dict(self.rejection_reasons),
-            "seed": self.seed,
-            "timestamp": self.timestamp,
-        }
+    @classmethod
+    def from_dict(cls, data: Union["CustomerPoint", Dict[str, Any]]) -> "CustomerPoint":
+        if isinstance(data, cls):
+            return data
+        orig = _to_tuple_2(data.get("original_coords"))
+        if orig is None:
+            raise ValueError("Data pelanggan tidak memiliki `original_coords`.")
+        return cls(
+            customer_id=str(data.get("customer_id") or f"CUST_{uuid.uuid4().hex[:6].upper()}"),
+            original_coords=orig,
+            snapped_node=data.get("snapped_node"),
+            snapped_edge=_to_edge_tuple(data.get("snapped_edge")),
+            snapped_coords=_to_tuple_2(data.get("snapped_coords")),
+            snapped_projected_coords=_to_tuple_2(data.get("snapped_projected_coords")),
+            snap_distance_m=(
+                float(data["snap_distance_m"]) if data.get("snap_distance_m") is not None else None
+            ),
+            snap_position_m=(
+                float(data["snap_position_m"]) if data.get("snap_position_m") is not None else None
+            ),
+            is_valid=bool(data.get("is_valid", False)),
+            status=str(data.get("status") or "pending"),
+            rejection_reason=data.get("rejection_reason"),
+        )
 
 
 @dataclass
 class DeliveryOrder:
     order_id: str
     restaurant: Restaurant
-    customer: Optional[CustomerPoint]
-    primary_route: Optional[Dict[str, Any]]
-    alternative_routes: List[Dict[str, Any]]
-    timestamp: str
-    status: Literal[
-        "routed",
-        "no_route",
-        "invalid_restaurant",
-        "invalid_customer",
-        "snap_failed",
-        "error",
-    ]
+    customer: CustomerPoint
+    primary_route: Optional[Dict[str, Any]] = None
+    alternative_routes: List[Dict[str, Any]] = field(default_factory=list)
+    status: str = "pending"  # "success" | "invalid_restaurant" | "invalid_customer" | "route_not_found" | "error"
     error_message: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "order_id": self.order_id,
             "restaurant": self.restaurant.to_dict(),
-            "customer": self.customer.to_dict() if self.customer else None,
+            "customer": self.customer.to_dict(),
             "primary_route": self.primary_route,
-            "alternative_routes": list(self.alternative_routes),
-            "timestamp": self.timestamp,
+            "alternative_routes": self.alternative_routes,
             "status": self.status,
             "error_message": self.error_message,
+            "metadata": self.metadata,
         }
+
+
+# ---------------------------------------------------------------------------
+# Utilitas CRS & Indeks Spasial Edge (STRtree)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _EdgeSpatialEntry:
+    u: Any
+    v: Any
+    key: Any
+    line: LineString
+    length_m: float
 
 
 @dataclass
-class SimulationResult:
-    simulation_id: str
-    seed: Optional[int]
-    restaurant: Restaurant
-    customers: List[CustomerPoint]
-    orders: List[DeliveryOrder]
-    attempts_used: int
-    max_attempts: int
-    rejected_count: int
-    rejection_reasons: Dict[str, int]
-    timestamp: str
-    status: Literal[
-        "completed",
-        "partial",
-        "no_valid_customers",
-        "invalid_restaurant",
-        "no_route",
-    ]
-    notes: List[str] = field(default_factory=list)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "simulation_id": self.simulation_id,
-            "seed": self.seed,
-            "restaurant": self.restaurant.to_dict(),
-            "customers": [c.to_dict() for c in self.customers],
-            "orders": [o.to_dict() for o in self.orders],
-            "attempts_used": self.attempts_used,
-            "max_attempts": self.max_attempts,
-            "rejected_count": self.rejected_count,
-            "rejection_reasons": dict(self.rejection_reasons),
-            "timestamp": self.timestamp,
-            "status": self.status,
-            "notes": list(self.notes),
-        }
+class _EdgeSpatialIndex:
+    entries: List[_EdgeSpatialEntry]
+    tree: Optional[STRtree]
 
 
-# ---------------------------------------------------------------------------
-# Utilitas Geometri, Jarak, dan Snapping
-# ---------------------------------------------------------------------------
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+_EDGE_INDEX_CACHE: "weakref.WeakKeyDictionary[nx.Graph, _EdgeSpatialIndex]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _normalize_polygon(polygon: PolygonLike) -> Union[Polygon, MultiPolygon]:
     if isinstance(polygon, (Polygon, MultiPolygon)):
-        if polygon.is_empty or not polygon.is_valid:
-            raise ValueError("Polygon wilayah operasional kosong atau tidak valid.")
         return polygon
-    poly = Polygon(polygon)
-    if poly.is_empty or not poly.is_valid:
-        raise ValueError("Polygon dari daftar koordinat kosong atau tidak valid.")
-    return poly
+    return Polygon(polygon)
 
 
-def _is_geographic(
-    x: float,
-    y: float,
-    coordinate_mode: CoordinateMode = "auto",
-) -> bool:
-    if coordinate_mode == "geographic":
-        return True
-    if coordinate_mode == "projected":
-        return False
-    return -180.0 <= x <= 180.0 and -90.0 <= y <= 90.0
+def _get_crs_transformers(
+    graph: nx.Graph,
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+) -> Tuple[Optional[Transformer], Optional[Transformer], bool]:
+    """Bangun pasangan transformer (source -> graph, graph -> source, is_metric_graph)."""
+    graph_crs_raw = graph.graph.get("crs")
+    if graph_crs_raw is None or source_crs is None:
+        return None, None, False
+
+    src = CRS.from_user_input(source_crs)
+    dst = CRS.from_user_input(graph_crs_raw)
+    is_metric = not dst.is_geographic
+
+    if src == dst:
+        return None, None, is_metric
+
+    to_graph = Transformer.from_crs(src, dst, always_xy=True)
+    to_source = Transformer.from_crs(dst, src, always_xy=True)
+    return to_graph, to_source, is_metric
 
 
-def compute_distance_m(
-    coord_a: Tuple[float, float],
-    coord_b: Tuple[float, float],
-    coordinate_mode: CoordinateMode = "auto",
-) -> float:
-    """Hitung jarak dalam meter antara dua titik (x, y)."""
-    x1, y1 = coord_a
-    x2, y2 = coord_b
+def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    r = 6_371_000.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
+    )
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
-    if _is_geographic(x1, y1, coordinate_mode) and _is_geographic(x2, y2, coordinate_mode):
-        radius_m = 6_371_000.0
-        lon1, lat1, lon2, lat2 = map(math.radians, (x1, y1, x2, y2))
-        dlon = lon2 - lon1
-        dlat = lat2 - lat1
-        a = (
-            math.sin(dlat / 2.0) ** 2
-            + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2.0) ** 2
+
+def _build_oriented_edge_linestring(
+    graph: nx.Graph,
+    u: Any,
+    v: Any,
+    data: Dict[str, Any],
+) -> Optional[LineString]:
+    """Bangun LineString berorientasi (u -> v) untuk sebuah edge graf."""
+    nu = graph.nodes.get(u, {})
+    nv = graph.nodes.get(v, {})
+    has_node_xy = ("x" in nu and "y" in nu and "x" in nv and "y" in nv)
+
+    geom = data.get("geometry")
+    if isinstance(geom, LineString) and len(geom.coords) >= 2:
+        coords = [(float(c[0]), float(c[1])) for c in geom.coords]
+        if has_node_xy:
+            ux, uy = float(nu["x"]), float(nu["y"])
+            vx, vy = float(nv["x"]), float(nv["y"])
+            fwd = math.hypot(coords[0][0] - ux, coords[0][1] - uy) + math.hypot(
+                coords[-1][0] - vx, coords[-1][1] - vy
+            )
+            rev = math.hypot(coords[-1][0] - ux, coords[-1][1] - uy) + math.hypot(
+                coords[0][0] - vx, coords[0][1] - vy
+            )
+            if rev + 1e-9 < fwd:
+                coords.reverse()
+        return LineString(coords)
+
+    if has_node_xy:
+        return LineString(
+            [(float(nu["x"]), float(nu["y"])), (float(nv["x"]), float(nv["y"]))]
         )
-        return 2.0 * radius_m * math.asin(min(1.0, math.sqrt(a)))
+    return None
 
-    return math.hypot(x2 - x1, y2 - y1)
+
+def _get_edge_spatial_index(graph: nx.Graph) -> _EdgeSpatialIndex:
+    cached = _EDGE_INDEX_CACHE.get(graph)
+    if cached is not None:
+        return cached
+
+    entries: List[_EdgeSpatialEntry] = []
+    if graph.is_multigraph():
+        edge_iter = graph.edges(keys=True, data=True)
+    else:
+        edge_iter = ((u, v, 0, data) for u, v, data in graph.edges(data=True))
+
+    for u, v, key, data in edge_iter:
+        if u == v:
+            continue
+        line = _build_oriented_edge_linestring(graph, u, v, data)
+        if line is None or line.is_empty:
+            continue
+        length_m = float(data.get("length", line.length))
+        entries.append(_EdgeSpatialEntry(u=u, v=v, key=key, line=line, length_m=length_m))
+
+    tree = STRtree([e.line for e in entries]) if entries else None
+    index = _EdgeSpatialIndex(entries=entries, tree=tree)
+    try:
+        _EDGE_INDEX_CACHE[graph] = index
+    except TypeError:
+        pass
+    return index
+
+
+# ---------------------------------------------------------------------------
+# Validasi Polygon & Edge Snapping Sejati
+# ---------------------------------------------------------------------------
+
+def is_point_inside_polygon(
+    coords: Tuple[float, float],
+    polygon: PolygonLike,
+) -> bool:
+    """Cek apakah titik (x=lon, y=lat) berada di dalam atau pada batas polygon."""
+    poly = _normalize_polygon(polygon)
+    return bool(poly.covers(Point(float(coords[0]), float(coords[1]))))
 
 
 def snap_point_to_graph(
+    coords: Tuple[float, float],
     graph: nx.Graph,
-    x: float,
-    y: float,
-    coordinate_mode: CoordinateMode = "auto",
-) -> Tuple[Optional[Any], Optional[Tuple[float, float]], Optional[float]]:
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+) -> Dict[str, Any]:
+    """Proyeksi ortogonal (edge snapping) titik input ke segmen edge terdekat pada graf.
+
+    Mengembalikan:
+        - `snapped_node`: node ujung jika dekat endpoint, atau node `u` sebagai referensi
+        - `snapped_edge`: `(u, v, key)` edge terdekat
+        - `snapped_coords`: `(lon, lat)` dalam `source_crs`
+        - `snapped_projected_coords`: `(x, y)` dalam CRS graf
+        - `snap_distance_m`: jarak ortogonal dalam meter
+        - `snap_position_m`: posisi proyeksi sepanjang `LineString` dari node `u`
     """
-    Cari node terdekat pada jaringan jalan berdasarkan atribut x dan y.
-    Mengembalikan (node_id, (node_x, node_y), distance_m).
-    """
-    if graph is None or graph.number_of_nodes() == 0:
-        return None, None, None
+    if graph is None or graph.number_of_edges() == 0:
+        raise ValueError("Graf jalan kosong atau belum dimuat.")
 
-    best_node: Optional[Any] = None
-    best_coords: Optional[Tuple[float, float]] = None
-    best_dist = float("inf")
+    index = _get_edge_spatial_index(graph)
+    if not index.entries or index.tree is None:
+        raise ValueError("Graf jalan tidak memiliki edge dengan koordinat valid.")
 
-    for node_id, data in graph.nodes(data=True):
-        nx_val = data.get("x")
-        ny_val = data.get("y")
-        if nx_val is None or ny_val is None:
-            continue
-        if not (math.isfinite(nx_val) and math.isfinite(ny_val)):
-            continue
-
-        dist = compute_distance_m((x, y), (nx_val, ny_val), coordinate_mode=coordinate_mode)
-        if dist < best_dist:
-            best_dist = dist
-            best_node = node_id
-            best_coords = (float(nx_val), float(ny_val))
-
-    if best_node is None:
-        return None, None, None
-
-    return best_node, best_coords, round(best_dist, 3)
-
-
-def _serialize_route(route_obj: Any) -> Dict[str, Any]:
-    """Pastikan hasil rute berupa dictionary ringan tanpa objek geometri Shapely."""
-    if isinstance(route_obj, dict):
-        data = dict(route_obj)
-    elif hasattr(route_obj, "to_dict") and callable(route_obj.to_dict):
-        data = dict(route_obj.to_dict())
-    elif hasattr(route_obj, "__dataclass_fields__"):
-        data = asdict(route_obj)
+    to_graph, to_source, is_metric = _get_crs_transformers(graph, source_crs=source_crs)
+    px, py = float(coords[0]), float(coords[1])
+    if to_graph is not None:
+        gx, gy = to_graph.transform(px, py)
     else:
-        raise TypeError(f"Format objek rute tidak didukung: {type(route_obj)!r}")
+        gx, gy = px, py
 
-    geom = data.get("geometry")
-    if geom is not None and hasattr(geom, "coords"):
-        data["geometry"] = [[float(x), float(y)] for x, y in geom.coords]
+    query_pt = Point(gx, gy)
+    nearest_idx = int(index.tree.nearest(query_pt))
+    entry = index.entries[nearest_idx]
 
-    return data
+    geom_len = entry.line.length
+    if geom_len <= 0.0:
+        pos_on_geom = 0.0
+        proj_pt = Point(entry.line.coords[0])
+    else:
+        pos_on_geom = float(entry.line.project(query_pt))
+        proj_pt = entry.line.interpolate(pos_on_geom)
+
+    if to_source is not None:
+        snap_x, snap_y = to_source.transform(proj_pt.x, proj_pt.y)
+    else:
+        snap_x, snap_y = proj_pt.x, proj_pt.y
+
+    if is_metric:
+        snap_distance_m = float(query_pt.distance(proj_pt))
+    else:
+        # Graf berada dalam koordinat geografis derajat (bukan proyeksi metrik)
+        graph_crs_raw = graph.graph.get("crs")
+        if graph_crs_raw is not None and CRS.from_user_input(graph_crs_raw).is_geographic:
+            snap_distance_m = _haversine_m(px, py, snap_x, snap_y)
+        else:
+            # Graf sintetis tanpa CRS (unit langsung dianggap meter)
+            snap_distance_m = float(query_pt.distance(proj_pt))
+
+    # Konversi posisi proyeksi ke skala panjang atribut edge
+    if geom_len > 0.0:
+        frac = min(1.0, max(0.0, pos_on_geom / geom_len))
+    else:
+        frac = 0.0
+    pos_m = frac * entry.length_m
+
+    if pos_m <= SNAP_ENDPOINT_EPSILON_M:
+        snapped_node = entry.u
+        pos_m = 0.0
+    elif (entry.length_m - pos_m) <= SNAP_ENDPOINT_EPSILON_M:
+        snapped_node = entry.v
+        pos_m = entry.length_m
+    else:
+        snapped_node = entry.u
+
+    return {
+        "snapped_node": snapped_node,
+        "snapped_edge": (entry.u, entry.v, entry.key),
+        "snapped_coords": (float(snap_x), float(snap_y)),
+        "snapped_projected_coords": (float(proj_pt.x), float(proj_pt.y)),
+        "snap_distance_m": round(snap_distance_m, 3),
+        "snap_position_m": round(pos_m, 4),
+    }
 
 
-# ---------------------------------------------------------------------------
-# Loader Restoran (Manual & OSM POI)
-# ---------------------------------------------------------------------------
+def snap_restaurant_to_graph(
+    restaurant: Union[Restaurant, Dict[str, Any]],
+    graph: nx.Graph,
+    max_snap_distance_m: Optional[float] = None,
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+) -> Restaurant:
+    """Lakukan edge snapping pada objek/dict Restaurant dan perbarui status validasinya."""
+    rest = Restaurant.from_dict(restaurant)
+    if graph is None or graph.number_of_edges() == 0:
+        rest.is_valid = False
+        rest.status = "rejected_no_graph"
+        rest.rejection_reason = "Graf jaringan jalan belum tersedia."
+        return rest
 
-def load_restaurants_from_manual(records: Sequence[Dict[str, Any]]) -> List[Restaurant]:
-    """Konversi daftar input manual restoran menjadi list Restaurant."""
-    restaurants: List[Restaurant] = []
-    for idx, item in enumerate(records, start=1):
-        rest_id = str(item.get("restaurant_id") or item.get("id") or f"rest_manual_{idx:03d}")
-        name = str(item.get("name") or f"Restoran {idx}")
-        x = item.get("x", item.get("lon"))
-        y = item.get("y", item.get("lat"))
-        metadata = {
-            k: v
-            for k, v in item.items()
-            if k not in {"restaurant_id", "id", "name", "x", "y", "lon", "lat"}
-        }
-        restaurants.append(
-            Restaurant(
-                restaurant_id=rest_id,
-                name=name,
-                x=float(x) if x is not None else None,
-                y=float(y) if y is not None else None,
-                source="manual",
-                metadata=metadata,
-            )
+    snap = snap_point_to_graph((rest.x, rest.y), graph=graph, source_crs=source_crs)
+    rest.snapped_node = snap["snapped_node"]
+    rest.snapped_edge = snap["snapped_edge"]
+    rest.snapped_coords = snap["snapped_coords"]
+    rest.snapped_projected_coords = snap["snapped_projected_coords"]
+    rest.snap_distance_m = snap["snap_distance_m"]
+    rest.snap_position_m = snap["snap_position_m"]
+
+    if max_snap_distance_m is not None and rest.snap_distance_m > max_snap_distance_m:
+        rest.is_valid = False
+        rest.status = "rejected_too_far_from_road"
+        rest.rejection_reason = (
+            f"Jarak restoran ke segmen jalan terdekat ({rest.snap_distance_m:.1f} m) "
+            f"melebihi ambang batas {max_snap_distance_m:.1f} m."
         )
-    return restaurants
+    else:
+        rest.is_valid = True
+        rest.status = "valid"
+        rest.rejection_reason = None
+
+    return rest
 
 
-def load_restaurants_from_osm(
-    polygon: PolygonLike,
-    tags: Optional[Dict[str, Any]] = None,
-) -> List[Restaurant]:
-    """
-    Ambil POI restoran dari OpenStreetMap dalam polygon operasional.
-    Hanya menyimpan koordinat ringan (x, y), bukan objek geometri GeoDataFrame.
-    """
-    import osmnx as ox  # Lazy import agar modul tetap ringan saat testing offline
-
-    poly = _normalize_polygon(polygon)
-    query_tags = tags or {"amenity": ["restaurant", "fast_food", "cafe"]}
-    gdf = ox.features_from_polygon(poly, tags=query_tags)
-
-    restaurants: List[Restaurant] = []
-    for idx, (osm_idx, row) in enumerate(gdf.iterrows(), start=1):
-        geom = row.get("geometry")
-        x_val: Optional[float] = None
-        y_val: Optional[float] = None
-        if geom is not None and not geom.is_empty:
-            rep = geom if geom.geom_type == "Point" else geom.representative_point()
-            x_val, y_val = float(rep.x), float(rep.y)
-
-        name = row.get("name")
-        if name is None or (isinstance(name, float) and math.isnan(name)):
-            name = f"OSM Restaurant {idx}"
-
-        restaurants.append(
-            Restaurant(
-                restaurant_id=f"osm_{osm_idx}",
-                name=str(name),
-                x=x_val,
-                y=y_val,
-                source="osm",
-                metadata={"amenity": row.get("amenity")},
-            )
-        )
-    return restaurants
-
-
-# ---------------------------------------------------------------------------
-# Fungsi Inti Simulasi
-# ---------------------------------------------------------------------------
-
-def validate_customer_point(
-    point_coords: Tuple[float, float],
+def validate_and_snap_customer(
+    coords: Tuple[float, float],
     polygon: PolygonLike,
     graph: nx.Graph,
-    customer_id: str = "cust_001",
-    max_snap_distance_m: float = 150.0,
-    restaurant: Optional[Restaurant] = None,
-    min_separation_m: float = 0.0,
-    existing_customers: Optional[Sequence[CustomerPoint]] = None,
-    min_customer_spacing_m: float = 0.0,
-    coordinate_mode: CoordinateMode = "auto",
-    snap_fn: Optional[
-        Callable[[nx.Graph, float, float], Tuple[Optional[Any], Optional[Tuple[float, float]], Optional[float]]]
-    ] = None,
-    timestamp: Optional[str] = None,
+    max_snap_distance_m: float = DEFAULT_MAX_SNAP_DISTANCE_M,
+    customer_id: Optional[str] = None,
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
 ) -> CustomerPoint:
-    """
-    Validasi satu titik calon pelanggan:
-    1. Harus berada di dalam polygon operasional.
-    2. Tidak boleh identik dengan restoran atau terlalu dekat bila min_separation_m aktif.
-    3. Harus berhasil di-snap ke jaringan jalan dalam batas max_snap_distance_m.
-    """
-    ts = timestamp or _utc_now_iso()
-    poly = _normalize_polygon(polygon)
-    x, y = float(point_coords[0]), float(point_coords[1])
+    """Validasi lokasi pelanggan (di dalam polygon + edge snapping dalam ambang jarak)."""
+    cid = customer_id or f"CUST-{uuid.uuid4().hex[:6].upper()}"
+    orig = (float(coords[0]), float(coords[1]))
 
-    # 1. Cek batas polygon (covers mengizinkan titik tepat di garis batas, contains ketat di dalam)
-    if not poly.contains(Point(x, y)):
+    if not is_point_inside_polygon(orig, polygon):
         return CustomerPoint(
-            customer_id=customer_id,
-            original_coords=(x, y),
-            snapped_coords=None,
-            snapped_node=None,
-            snap_distance_m=None,
-            timestamp=ts,
-            status="outside_polygon",
-            reason="Titik berada di luar polygon wilayah operasional.",
+            customer_id=cid,
+            original_coords=orig,
+            is_valid=False,
+            status="rejected_outside_polygon",
+            rejection_reason="Titik pelanggan berada di luar batas polygon wilayah operasional.",
         )
 
-    # 2. Cek jarak terhadap restoran
-    if restaurant is not None and restaurant.has_valid_coordinates:
-        rest_coords = (float(restaurant.x), float(restaurant.y))  # type: ignore[arg-type]
-        dist_to_rest = compute_distance_m((x, y), rest_coords, coordinate_mode=coordinate_mode)
-        if dist_to_rest <= 1e-6:
-            return CustomerPoint(
-                customer_id=customer_id,
-                original_coords=(x, y),
-                snapped_coords=None,
-                snapped_node=None,
-                snap_distance_m=None,
-                timestamp=ts,
-                status="identical_to_restaurant",
-                reason="Titik pelanggan identik dengan koordinat restoran.",
-            )
-        if min_separation_m > 0.0 and dist_to_rest < min_separation_m:
-            return CustomerPoint(
-                customer_id=customer_id,
-                original_coords=(x, y),
-                snapped_coords=None,
-                snapped_node=None,
-                snap_distance_m=None,
-                timestamp=ts,
-                status="too_close_to_restaurant",
-                reason=(
-                    f"Jarak ke restoran ({dist_to_rest:.2f} m) lebih kecil dari "
-                    f"minimum separation ({min_separation_m:.2f} m)."
-                ),
-            )
-
-    # 3. Cek jarak terhadap pelanggan lain (opsional)
-    if existing_customers and min_customer_spacing_m > 0.0:
-        for other in existing_customers:
-            dist_other = compute_distance_m(
-                (x, y), other.original_coords, coordinate_mode=coordinate_mode
-            )
-            if dist_other < min_customer_spacing_m:
-                return CustomerPoint(
-                    customer_id=customer_id,
-                    original_coords=(x, y),
-                    snapped_coords=None,
-                    snapped_node=None,
-                    snap_distance_m=None,
-                    timestamp=ts,
-                    status="too_close_to_other_customer",
-                    reason=(
-                        f"Terlalu dekat dengan {other.customer_id} "
-                        f"({dist_other:.2f} m < {min_customer_spacing_m:.2f} m)."
-                    ),
-                )
-
-    # 4. Snapping ke jaringan jalan
-    if snap_fn is not None:
-        snapped_node, snapped_coords, snap_dist = snap_fn(graph, x, y)
-    else:
-        snapped_node, snapped_coords, snap_dist = snap_point_to_graph(
-            graph, x, y, coordinate_mode=coordinate_mode
+    if graph is None or graph.number_of_edges() == 0:
+        return CustomerPoint(
+            customer_id=cid,
+            original_coords=orig,
+            is_valid=False,
+            status="rejected_no_graph",
+            rejection_reason="Graf jaringan jalan belum tersedia.",
         )
 
-    if snapped_node is None or snapped_coords is None or snap_dist is None:
+    snap = snap_point_to_graph(orig, graph=graph, source_crs=source_crs)
+    if snap["snap_distance_m"] > max_snap_distance_m:
         return CustomerPoint(
-            customer_id=customer_id,
-            original_coords=(x, y),
-            snapped_coords=None,
-            snapped_node=None,
-            snap_distance_m=None,
-            timestamp=ts,
-            status="snap_failed",
-            reason="Gagal melakukan snapping ke jaringan jalan.",
-        )
-
-    if snap_dist > max_snap_distance_m:
-        return CustomerPoint(
-            customer_id=customer_id,
-            original_coords=(x, y),
-            snapped_coords=snapped_coords,
-            snapped_node=snapped_node,
-            snap_distance_m=snap_dist,
-            timestamp=ts,
-            status="too_far_from_road",
-            reason=(
-                f"Jarak snapping ({snap_dist:.2f} m) melebihi batas "
-                f"maksimum ({max_snap_distance_m:.2f} m)."
+            customer_id=cid,
+            original_coords=orig,
+            snapped_node=snap["snapped_node"],
+            snapped_edge=snap["snapped_edge"],
+            snapped_coords=snap["snapped_coords"],
+            snapped_projected_coords=snap["snapped_projected_coords"],
+            snap_distance_m=snap["snap_distance_m"],
+            snap_position_m=snap["snap_position_m"],
+            is_valid=False,
+            status="rejected_too_far_from_road",
+            rejection_reason=(
+                f"Jarak ke segmen jalan terdekat ({snap['snap_distance_m']:.1f} m) "
+                f"melebihi ambang batas {max_snap_distance_m:.1f} m."
             ),
         )
 
     return CustomerPoint(
-        customer_id=customer_id,
-        original_coords=(x, y),
-        snapped_coords=snapped_coords,
-        snapped_node=snapped_node,
-        snap_distance_m=snap_dist,
-        timestamp=ts,
+        customer_id=cid,
+        original_coords=orig,
+        snapped_node=snap["snapped_node"],
+        snapped_edge=snap["snapped_edge"],
+        snapped_coords=snap["snapped_coords"],
+        snapped_projected_coords=snap["snapped_projected_coords"],
+        snap_distance_m=snap["snap_distance_m"],
+        snap_position_m=snap["snap_position_m"],
+        is_valid=True,
         status="valid",
-        reason=None,
     )
 
 
 def generate_random_customers(
     polygon: PolygonLike,
     graph: nx.Graph,
-    n_customers: int = 5,
+    count: int = 1,
     seed: Optional[int] = None,
-    max_attempts: int = 500,
-    max_snap_distance_m: float = 150.0,
-    restaurant: Optional[Restaurant] = None,
-    min_separation_m: float = 50.0,
-    min_customer_spacing_m: float = 0.0,
-    coordinate_mode: CoordinateMode = "auto",
-    id_prefix: str = "cust",
-    snap_fn: Optional[
-        Callable[[nx.Graph, float, float], Tuple[Optional[Any], Optional[Tuple[float, float]], Optional[float]]]
-    ] = None,
-) -> CustomerGenerationResult:
-    """
-    Bangkitkan sejumlah calon pelanggan secara acak di dalam polygon operasional
-    dengan rejection sampling, random seed yang dapat direproduksi, dan batas percobaan.
-    """
-    if n_customers < 0:
-        raise ValueError("n_customers tidak boleh negatif.")
-    if max_attempts < 0:
-        raise ValueError("max_attempts tidak boleh negatif.")
-
+    max_snap_distance_m: float = DEFAULT_MAX_SNAP_DISTANCE_M,
+    max_attempts_per_customer: int = DEFAULT_MAX_SAMPLING_ATTEMPTS,
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+) -> Dict[str, Any]:
+    """Generate titik pelanggan acak terkontrol (deterministic seed + rejection sampling)."""
     poly = _normalize_polygon(polygon)
     minx, miny, maxx, maxy = poly.bounds
     rng = random.Random(seed)
-    ts = _utc_now_iso()
 
     valid_customers: List[CustomerPoint] = []
-    rejection_reasons: Dict[str, int] = {}
-    attempts_used = 0
     rejected_count = 0
+    total_attempts = 0
+    max_total_attempts = max(count, 1) * max(max_attempts_per_customer, 1)
 
-    while len(valid_customers) < n_customers and attempts_used < max_attempts:
-        attempts_used += 1
-        cand_x = rng.uniform(minx, maxx)
-        cand_y = rng.uniform(miny, maxy)
+    while len(valid_customers) < count and total_attempts < max_total_attempts:
+        total_attempts += 1
+        rx = rng.uniform(minx, maxx)
+        ry = rng.uniform(miny, maxy)
 
-        # Cek polygon sebelum snapping agar percobaan di luar polygon cepat ditolak
-        if not poly.contains(Point(cand_x, cand_y)):
+        if not poly.covers(Point(rx, ry)):
             rejected_count += 1
-            rejection_reasons["outside_polygon"] = rejection_reasons.get("outside_polygon", 0) + 1
             continue
 
-        candidate_id = f"{id_prefix}_{len(valid_customers) + 1:03d}"
-        customer = validate_customer_point(
-            point_coords=(cand_x, cand_y),
+        cid = f"CUST-{len(valid_customers) + 1:03d}"
+        candidate = validate_and_snap_customer(
+            coords=(rx, ry),
             polygon=poly,
             graph=graph,
-            customer_id=candidate_id,
             max_snap_distance_m=max_snap_distance_m,
-            restaurant=restaurant,
-            min_separation_m=min_separation_m,
-            existing_customers=valid_customers,
-            min_customer_spacing_m=min_customer_spacing_m,
-            coordinate_mode=coordinate_mode,
-            snap_fn=snap_fn,
-            timestamp=ts,
+            customer_id=cid,
+            source_crs=source_crs,
         )
-
-        if customer.is_valid:
-            valid_customers.append(customer)
+        if candidate.is_valid:
+            valid_customers.append(candidate)
         else:
             rejected_count += 1
-            rejection_reasons[customer.status] = rejection_reasons.get(customer.status, 0) + 1
 
-    return CustomerGenerationResult(
-        customers=valid_customers,
-        requested_count=n_customers,
-        attempts_used=attempts_used,
-        max_attempts=max_attempts,
-        rejected_count=rejected_count,
-        rejection_reasons=rejection_reasons,
-        seed=seed,
-        timestamp=ts,
+    return {
+        "customers": valid_customers,
+        "requested_count": count,
+        "generated_count": len(valid_customers),
+        "attempts": total_attempts,
+        "rejected_count": rejected_count,
+        "seed": seed,
+        "is_complete": len(valid_customers) == count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Virtual Split Node pada Graf Kerja untuk Edge Snapping Akurat
+# ---------------------------------------------------------------------------
+
+def _find_matching_reverse_edge(
+    graph: nx.MultiDiGraph,
+    u: Any,
+    v: Any,
+    projected_pt: Point,
+    tolerance_m: float = REVERSE_EDGE_MATCH_TOLERANCE_M,
+) -> Optional[Tuple[Any, LineString, float]]:
+    """Cari edge berarah balik (v -> u, rev_key) yang sejajar dengan titik proyeksi (jalan dua arah)."""
+    if not graph.has_edge(v, u):
+        return None
+
+    best_match: Optional[Tuple[float, Any, LineString, float]] = None
+    for rev_key, rev_data in graph.get_edge_data(v, u).items():
+        rev_line = _build_oriented_edge_linestring(graph, v, u, rev_data)
+        if rev_line is None or rev_line.is_empty:
+            continue
+        dist = float(rev_line.distance(projected_pt))
+        if dist <= tolerance_m:
+            rev_len = float(rev_data.get("length", rev_line.length))
+            if best_match is None or dist < best_match[0]:
+                best_match = (dist, rev_key, rev_line, rev_len)
+
+    if best_match is None:
+        return None
+    return best_match[1], best_match[2], best_match[3]
+
+
+def _split_single_edge_with_points(
+    work_graph: nx.MultiDiGraph,
+    u: Any,
+    v: Any,
+    key: Any,
+    split_specs: List[Tuple[str, float, Point]],
+) -> None:
+    """Belah satu edge `(u, v, key)` pada `work_graph` di satu atau lebih posisi `pos_m` (berurutan)."""
+    if not work_graph.has_edge(u, v, key=key):
+        return
+
+    edge_data = dict(work_graph.edges[u, v, key])
+    line = _build_oriented_edge_linestring(work_graph, u, v, edge_data)
+    if line is None or line.is_empty:
+        return
+
+    total_len = float(edge_data.get("length", line.length))
+    geom_len = float(line.length)
+
+    # Urutkan split point berdasarkan posisi sepanjang edge dari u -> v
+    ordered = sorted(split_specs, key=lambda item: item[1])
+    work_graph.remove_edge(u, v, key=key)
+
+    chain_nodes: List[Any] = [u]
+    chain_fracs: List[float] = [0.0]
+
+    for node_id, pos_m, proj_pt in ordered:
+        if node_id not in work_graph:
+            work_graph.add_node(node_id, x=float(proj_pt.x), y=float(proj_pt.y), is_virtual=True)
+        frac = min(1.0, max(0.0, pos_m / total_len)) if total_len > 0.0 else 0.0
+        chain_nodes.append(node_id)
+        chain_fracs.append(frac)
+
+    chain_nodes.append(v)
+    chain_fracs.append(1.0)
+
+    for idx in range(len(chain_nodes) - 1):
+        a_node = chain_nodes[idx]
+        b_node = chain_nodes[idx + 1]
+        if a_node == b_node:
+            continue
+
+        f_start = chain_fracs[idx]
+        f_end = chain_fracs[idx + 1]
+        seg_len = max(0.0, total_len * (f_end - f_start))
+
+        if geom_len > 0.0 and f_end > f_start:
+            sub_geom = substring(line, f_start, f_end, normalized=True)
+            if not isinstance(sub_geom, LineString) or len(sub_geom.coords) < 2:
+                na, nb = work_graph.nodes[a_node], work_graph.nodes[b_node]
+                sub_geom = LineString([(na["x"], na["y"]), (nb["x"], nb["y"])])
+        else:
+            na, nb = work_graph.nodes[a_node], work_graph.nodes[b_node]
+            sub_geom = LineString([(na["x"], na["y"]), (nb["x"], nb["y"])])
+
+        seg_attrs = {k: val for k, val in edge_data.items() if k not in ("length", "geometry")}
+        seg_attrs["length"] = seg_len
+        seg_attrs["geometry"] = sub_geom
+        work_graph.add_edge(a_node, b_node, **seg_attrs)
+
+
+def _prepare_edge_snapped_graph(
+    graph: nx.MultiDiGraph,
+    restaurant: Restaurant,
+    customer: CustomerPoint,
+) -> Tuple[nx.MultiDiGraph, Any, Any]:
+    """Bangun salinan graf kerja dengan virtual split node pada titik edge snapping.
+
+    Menjamin rute dimulai & berakhir tepat di proyeksi pinggir jalan (bukan melompat
+    ke persimpangan) sambil tetap menghormati jalan satu arah dan dua arah.
+    """
+    work_graph = graph.copy()
+
+    def _resolve_point_split(
+        entity: Union[Restaurant, CustomerPoint],
+        virtual_node_id: str,
+    ) -> Tuple[Any, Optional[Tuple[Any, Any, Any]], Optional[float], Optional[Point]]:
+        edge = entity.snapped_edge
+        pos_m = entity.snap_position_m
+        proj_xy = entity.snapped_projected_coords
+
+        if edge is None or pos_m is None or proj_xy is None or not work_graph.has_edge(*edge):
+            return entity.snapped_node, None, None, None
+
+        u, v, key = edge
+        edge_len = float(work_graph.edges[u, v, key].get("length", 0.0))
+
+        if pos_m <= SNAP_ENDPOINT_EPSILON_M:
+            return u, None, None, None
+        if edge_len - pos_m <= SNAP_ENDPOINT_EPSILON_M:
+            return v, None, None, None
+
+        return virtual_node_id, edge, pos_m, Point(proj_xy[0], proj_xy[1])
+
+    origin_node, origin_edge, origin_pos, origin_pt = _resolve_point_split(
+        restaurant, "__origin_snap__"
+    )
+    dest_node, dest_edge, dest_pos, dest_pt = _resolve_point_split(
+        customer, "__dest_snap__"
     )
 
+    # Kasus khusus: asal dan tujuan berada di titik proyeksi yang sama persis
+    if (
+        origin_edge is not None
+        and dest_edge == origin_edge
+        and origin_pos is not None
+        and dest_pos is not None
+        and abs(origin_pos - dest_pos) <= SNAP_ENDPOINT_EPSILON_M
+    ):
+        dest_node = origin_node
+        dest_edge = None
+
+    # Kumpulkan seluruh titik split per edge (termasuk reverse edge untuk jalan dua arah)
+    edge_splits: Dict[Tuple[Any, Any, Any], List[Tuple[str, float, Point]]] = {}
+
+    for node_id, edge, pos_m, proj_pt in (
+        (origin_node, origin_edge, origin_pos, origin_pt),
+        (dest_node, dest_edge, dest_pos, dest_pt),
+    ):
+        if edge is None or pos_m is None or proj_pt is None:
+            continue
+
+        edge_splits.setdefault(edge, []).append((str(node_id), pos_m, proj_pt))
+
+        u, v, _ = edge
+        rev_match = _find_matching_reverse_edge(work_graph, u, v, proj_pt)
+        if rev_match is not None:
+            rev_key, rev_line, rev_len = rev_match
+            rev_geom_len = float(rev_line.length)
+            rev_pos_on_geom = float(rev_line.project(proj_pt)) if rev_geom_len > 0.0 else 0.0
+            rev_frac = min(1.0, max(0.0, rev_pos_on_geom / rev_geom_len)) if rev_geom_len > 0.0 else 0.0
+            rev_pos_m = rev_frac * rev_len
+            if SNAP_ENDPOINT_EPSILON_M < rev_pos_m < (rev_len - SNAP_ENDPOINT_EPSILON_M):
+                rev_edge = (v, u, rev_key)
+                edge_splits.setdefault(rev_edge, []).append((str(node_id), rev_pos_m, proj_pt))
+
+    for edge_ref, specs in edge_splits.items():
+        _split_single_edge_with_points(work_graph, edge_ref[0], edge_ref[1], edge_ref[2], specs)
+
+    return work_graph, origin_node, dest_node
+
+
+def _convert_route_to_source_crs(
+    route_result: RouteResult,
+    to_source: Optional[Transformer],
+    source_crs: Optional[Union[str, CRS]],
+) -> Dict[str, Any]:
+    """Konversi `geometry` RouteResult dari CRS graf ke `source_crs` (default EPSG:4326)."""
+    route_dict = route_result.to_dict()
+    if to_source is not None and route_dict.get("geometry"):
+        converted = []
+        for x, y in route_dict["geometry"]:
+            lon, lat = to_source.transform(float(x), float(y))
+            converted.append((float(lon), float(lat)))
+        route_dict["geometry"] = converted
+        route_dict["crs"] = CRS.from_user_input(source_crs).to_string() if source_crs else None
+    return route_dict
+
+
+# ---------------------------------------------------------------------------
+# Orkestrasi Order & Integrasi Route Engine
+# ---------------------------------------------------------------------------
 
 def create_delivery_order(
-    graph: nx.Graph,
-    restaurant: Restaurant,
-    customer: Optional[CustomerPoint],
-    order_id: Optional[str] = None,
-    max_snap_distance_m: float = 150.0,
-    coordinate_mode: CoordinateMode = "auto",
-    route_fn: Optional[Callable[..., List[Any]]] = None,
-    route_kwargs: Optional[Dict[str, Any]] = None,
-    snap_fn: Optional[
-        Callable[[nx.Graph, float, float], Tuple[Optional[Any], Optional[Tuple[float, float]], Optional[float]]]
-    ] = None,
+    graph: nx.MultiDiGraph,
+    restaurant: Union[Restaurant, Dict[str, Any]],
+    customer: Union[CustomerPoint, Dict[str, Any]],
+    max_alternatives: int = DEFAULT_MAX_ALTERNATIVES,
+    k_candidates: int = DEFAULT_K_CANDIDATES,
+    max_overlap_ratio: float = DEFAULT_MAX_EDGE_OVERLAP_RATIO,
+    max_detour_ratio: float = DEFAULT_MAX_DETOUR_RATIO,
+    max_snap_distance_m: Optional[float] = None,
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
 ) -> DeliveryOrder:
-    """
-    Buat satu order pengiriman dari restoran ke pelanggan dan hitung rute utama
-    serta rute alternatif menggunakan route_engine.
-    """
-    ts = _utc_now_iso()
-    resolved_order_id = order_id or f"ord_{restaurant.restaurant_id}_{customer.customer_id if customer else 'none'}"
+    """Bangun DeliveryOrder dan hitung rute utama (Dijkstra) + rute alternatif (Yen)."""
+    order_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+    rest_obj = Restaurant.from_dict(restaurant)
+    cust_obj = CustomerPoint.from_dict(customer)
 
-    # 1. Tangani restoran tanpa koordinat
-    if not restaurant.has_valid_coordinates:
+    if graph is None or graph.number_of_nodes() == 0:
         return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=restaurant,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
-            status="invalid_restaurant",
-            error_message=f"Restoran '{restaurant.name}' tidak memiliki koordinat valid.",
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
+            status="error",
+            error_message="Graf jaringan jalan belum dimuat.",
         )
 
-    # 2. Tangani pelanggan kosong atau tidak valid
-    if customer is None or not customer.is_valid or customer.snapped_node is None:
-        return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=restaurant,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
-            status="invalid_customer",
-            error_message="Data pelanggan tidak valid atau belum ter-snap ke jaringan jalan.",
+    # Pastikan restoran sudah di-snap dengan edge snapping
+    if rest_obj.snapped_edge is None or rest_obj.snapped_projected_coords is None:
+        rest_obj = snap_restaurant_to_graph(
+            rest_obj,
+            graph=graph,
+            max_snap_distance_m=max_snap_distance_m,
+            source_crs=source_crs,
         )
-
-    # 3. Snap restoran bila belum memiliki snapped_node
-    rest_copy = Restaurant(**restaurant.to_dict())
-    if rest_copy.snapped_node is None:
-        if snap_fn is not None:
-            r_node, r_coords, r_dist = snap_fn(graph, float(rest_copy.x), float(rest_copy.y))  # type: ignore[arg-type]
-        else:
-            r_node, r_coords, r_dist = snap_point_to_graph(
-                graph,
-                float(rest_copy.x),  # type: ignore[arg-type]
-                float(rest_copy.y),  # type: ignore[arg-type]
-                coordinate_mode=coordinate_mode,
+    elif max_snap_distance_m is not None and rest_obj.snap_distance_m is not None:
+        if rest_obj.snap_distance_m > max_snap_distance_m:
+            rest_obj.is_valid = False
+            rest_obj.status = "rejected_too_far_from_road"
+            rest_obj.rejection_reason = (
+                f"Jarak restoran ke jalan ({rest_obj.snap_distance_m:.1f} m) "
+                f"melebihi batas {max_snap_distance_m:.1f} m."
             )
 
-        if r_node is None or r_dist is None or r_dist > max_snap_distance_m:
+    if not rest_obj.is_valid:
+        return DeliveryOrder(
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
+            status="invalid_restaurant",
+            error_message=rest_obj.rejection_reason or "Lokasi restoran tidak valid.",
+        )
+
+    # Pastikan pelanggan valid & sudah di-snap
+    if cust_obj.snapped_edge is None or cust_obj.snapped_projected_coords is None:
+        snap_c = snap_point_to_graph(cust_obj.original_coords, graph=graph, source_crs=source_crs)
+        cust_obj.snapped_node = snap_c["snapped_node"]
+        cust_obj.snapped_edge = snap_c["snapped_edge"]
+        cust_obj.snapped_coords = snap_c["snapped_coords"]
+        cust_obj.snapped_projected_coords = snap_c["snapped_projected_coords"]
+        cust_obj.snap_distance_m = snap_c["snap_distance_m"]
+        cust_obj.snap_position_m = snap_c["snap_position_m"]
+
+    if not cust_obj.is_valid:
+        return DeliveryOrder(
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
+            status="invalid_customer",
+            error_message=cust_obj.rejection_reason or "Titik pelanggan tidak valid.",
+        )
+
+    if max_snap_distance_m is not None and cust_obj.snap_distance_m is not None:
+        if cust_obj.snap_distance_m > max_snap_distance_m:
             return DeliveryOrder(
-                order_id=resolved_order_id,
-                restaurant=rest_copy,
-                customer=customer,
-                primary_route=None,
-                alternative_routes=[],
-                timestamp=ts,
-                status="snap_failed",
+                order_id=order_id,
+                restaurant=rest_obj,
+                customer=cust_obj,
+                status="invalid_customer",
                 error_message=(
-                    f"Gagal snapping restoran '{rest_copy.name}' ke jaringan jalan "
-                    f"(jarak: {r_dist} m, batas: {max_snap_distance_m} m)."
+                    f"Jarak snap pelanggan ({cust_obj.snap_distance_m:.1f} m) "
+                    f"melebihi batas saat ini ({max_snap_distance_m:.1f} m)."
                 ),
             )
-        rest_copy.snapped_node = r_node
-        rest_copy.snapped_coords = r_coords
-        rest_copy.snap_distance_m = r_dist
 
-    # 4. Hitung rute dengan route_engine
-    active_route_fn = route_fn or default_calculate_routes
-    if active_route_fn is None:
-        return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=rest_copy,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
-            status="error",
-            error_message="Fungsi route_engine.calculate_routes tidak tersedia.",
-        )
-
-    kwargs = dict(route_kwargs or {})
     try:
-        raw_routes = active_route_fn(
-            graph,
-            rest_copy.snapped_node,
-            customer.snapped_node,
-            **kwargs,
+        work_graph, origin_node, dest_node = _prepare_edge_snapped_graph(
+            graph=graph,
+            restaurant=rest_obj,
+            customer=cust_obj,
         )
-    except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
-        return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=rest_copy,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
-            status="no_route",
-            error_message=f"Tidak ada rute yang dapat dicapai: {exc}",
+        route_results = calculate_routes(
+            graph=work_graph,
+            origin=origin_node,
+            destination=dest_node,
+            max_alternatives=max_alternatives,
+            k_candidates=k_candidates,
+            max_overlap_ratio=max_overlap_ratio,
+            max_detour_ratio=max_detour_ratio,
         )
-    except Exception as exc:  # Tangani error tak terduga dengan aman
+    except RouteEngineError as exc:
         return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=rest_copy,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
+            status="route_not_found",
+            error_message=str(exc),
+        )
+    except Exception as exc:
+        return DeliveryOrder(
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
             status="error",
             error_message=f"Gagal menghitung rute: {exc}",
         )
 
-    if not raw_routes:
+    if not route_results:
         return DeliveryOrder(
-            order_id=resolved_order_id,
-            restaurant=rest_copy,
-            customer=customer,
-            primary_route=None,
-            alternative_routes=[],
-            timestamp=ts,
-            status="no_route",
-            error_message="Mesin rute tidak menemukan lintasan yang valid.",
+            order_id=order_id,
+            restaurant=rest_obj,
+            customer=cust_obj,
+            status="route_not_found",
+            error_message="Tidak ada rute berarah yang ditemukan antara restoran dan pelanggan.",
         )
 
-    serialized = [_serialize_route(r) for r in raw_routes]
+    _, to_source, _ = _get_crs_transformers(graph, source_crs=source_crs)
+    converted_routes = [
+        _convert_route_to_source_crs(r, to_source=to_source, source_crs=source_crs)
+        for r in route_results
+    ]
+
+    primary_dict = converted_routes[0]
+    alt_dicts = converted_routes[1:]
+
     return DeliveryOrder(
-        order_id=resolved_order_id,
-        restaurant=rest_copy,
-        customer=customer,
-        primary_route=serialized[0],
-        alternative_routes=serialized[1:],
-        timestamp=ts,
-        status="routed",
-        error_message=None,
-    )
-
-
-def run_delivery_simulation(
-    polygon: PolygonLike,
-    graph: nx.Graph,
-    restaurant: Restaurant,
-    n_customers: int = 3,
-    seed: Optional[int] = 42,
-    max_attempts: int = 500,
-    max_snap_distance_m: float = 150.0,
-    min_separation_m: float = 50.0,
-    min_customer_spacing_m: float = 0.0,
-    coordinate_mode: CoordinateMode = "auto",
-    route_fn: Optional[Callable[..., List[Any]]] = None,
-    route_kwargs: Optional[Dict[str, Any]] = None,
-    snap_fn: Optional[
-        Callable[[nx.Graph, float, float], Tuple[Optional[Any], Optional[Tuple[float, float]], Optional[float]]]
-    ] = None,
-    simulation_id: Optional[str] = None,
-) -> SimulationResult:
-    """
-    Orkestrasi penuh simulasi pengiriman:
-    1. Validasi koordinat restoran.
-    2. Bangkitkan calon pelanggan acak di dalam polygon dan snap ke jalan.
-    3. Buat order dan hitung rute utama + alternatif untuk setiap pelanggan valid.
-    """
-    ts = _utc_now_iso()
-    sim_id = simulation_id or f"sim_{restaurant.restaurant_id}_{seed if seed is not None else 'rand'}"
-    notes: List[str] = []
-
-    if not restaurant.has_valid_coordinates:
-        return SimulationResult(
-            simulation_id=sim_id,
-            seed=seed,
-            restaurant=restaurant,
-            customers=[],
-            orders=[],
-            attempts_used=0,
-            max_attempts=max_attempts,
-            rejected_count=0,
-            rejection_reasons={},
-            timestamp=ts,
-            status="invalid_restaurant",
-            notes=[f"Restoran '{restaurant.name}' tidak memiliki koordinat valid."],
-        )
-
-    gen_result = generate_random_customers(
-        polygon=polygon,
-        graph=graph,
-        n_customers=n_customers,
-        seed=seed,
-        max_attempts=max_attempts,
-        max_snap_distance_m=max_snap_distance_m,
-        restaurant=restaurant,
-        min_separation_m=min_separation_m,
-        min_customer_spacing_m=min_customer_spacing_m,
-        coordinate_mode=coordinate_mode,
-        snap_fn=snap_fn,
-    )
-
-    if not gen_result.customers:
-        return SimulationResult(
-            simulation_id=sim_id,
-            seed=seed,
-            restaurant=restaurant,
-            customers=[],
-            orders=[],
-            attempts_used=gen_result.attempts_used,
-            max_attempts=gen_result.max_attempts,
-            rejected_count=gen_result.rejected_count,
-            rejection_reasons=gen_result.rejection_reasons,
-            timestamp=ts,
-            status="no_valid_customers",
-            notes=["Tidak ada pelanggan valid yang berhasil dibangkitkan dalam batas percobaan."],
-        )
-
-    if len(gen_result.customers) < n_customers:
-        notes.append(
-            f"Hanya {len(gen_result.customers)} dari {n_customers} pelanggan valid berhasil "
-            f"dibangkitkan setelah {gen_result.attempts_used} percobaan."
-        )
-
-    orders: List[DeliveryOrder] = []
-    for idx, cust in enumerate(gen_result.customers, start=1):
-        order = create_delivery_order(
-            graph=graph,
-            restaurant=restaurant,
-            customer=cust,
-            order_id=f"ord_{idx:03d}_{cust.customer_id}",
-            max_snap_distance_m=max_snap_distance_m,
-            coordinate_mode=coordinate_mode,
-            route_fn=route_fn,
-            route_kwargs=route_kwargs,
-            snap_fn=snap_fn,
-        )
-        orders.append(order)
-
-    routed_count = sum(1 for o in orders if o.status == "routed")
-    if routed_count == 0:
-        final_status: Literal[
-            "completed", "partial", "no_valid_customers", "invalid_restaurant", "no_route"
-        ] = "no_route"
-        notes.append("Semua order gagal menemukan rute yang dapat dicapai.")
-    elif routed_count == n_customers:
-        final_status = "completed"
-    else:
-        final_status = "partial"
-
-    return SimulationResult(
-        simulation_id=sim_id,
-        seed=seed,
-        restaurant=restaurant,
-        customers=gen_result.customers,
-        orders=orders,
-        attempts_used=gen_result.attempts_used,
-        max_attempts=gen_result.max_attempts,
-        rejected_count=gen_result.rejected_count,
-        rejection_reasons=gen_result.rejection_reasons,
-        timestamp=ts,
-        status=final_status,
-        notes=notes,
+        order_id=order_id,
+        restaurant=rest_obj,
+        customer=cust_obj,
+        primary_route=primary_dict,
+        alternative_routes=alt_dicts,
+        status="success",
+        metadata={
+            "max_alternatives": max_alternatives,
+            "k_candidates": k_candidates,
+            "max_overlap_ratio": max_overlap_ratio,
+            "max_detour_ratio": max_detour_ratio,
+            "restaurant_snap_distance_m": rest_obj.snap_distance_m,
+            "customer_snap_distance_m": cust_obj.snap_distance_m,
+            "snapping_method": "edge_snapping_virtual_split",
+        },
     )

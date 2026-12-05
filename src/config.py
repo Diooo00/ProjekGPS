@@ -13,7 +13,7 @@ APP_TITLE: Final[str] = (
     "MENGGUNAKAN OPENSTREETMAP DAN ALGORITMA GRAF"
 )
 APP_SHORT_TITLE: Final[str] = "Navigasi Cerdas Pesan-Antar"
-APP_VERSION: Final[str] = "0.1.0-mvp"
+APP_VERSION: Final[str] = "0.2.0-integrated"
 APP_DESCRIPTION: Final[str] = (
     "Simulasi sistem pengantaran makanan berbasis jaringan jalan nyata OpenStreetMap, "
     "graf berarah berbobot, edge snapping, algoritma Dijkstra, dan Yen's K-Shortest Loopless Paths."
@@ -27,7 +27,7 @@ CACHE_DIR: Final[Path] = DATA_DIR / "osm_cache"
 # === Pengaturan OpenStreetMap & OSMnx ===
 DEFAULT_NETWORK_TYPE: Final[str] = "drive"
 OSM_USER_AGENT: Final[str] = (
-    "SmartFoodDeliveryRoutingMVP/0.1 (Academic GIS Project; Streamlit+OSMnx)"
+    "SmartFoodDeliveryRoutingMVP/0.2 (Academic GIS Project; Streamlit+OSMnx)"
 )
 OSM_REQUEST_TIMEOUT_SEC: Final[int] = 120
 OSM_RESTAURANT_AMENITIES: Final[tuple[str, ...]] = ("restaurant", "fast_food")
@@ -35,8 +35,6 @@ OSM_OPTIONAL_AMENITIES: Final[tuple[str, ...]] = ("cafe",)
 
 # === Sistem Koordinat (CRS) ===
 CRS_WGS84: Final[str] = "EPSG:4326"
-# CRS metrik akan ditentukan dinamis per wilayah oleh osmnx.project_graph (UTM lokal).
-# Fallback metrik hanya digunakan bila proyeksi otomatis memerlukan referensi eksplisit.
 CRS_FALLBACK_METRIC: Final[str] = "EPSG:3857"
 
 # === Batas Wilayah Operasional ===
@@ -65,13 +63,13 @@ EDGE_OVERLAP_RANGE: Final[tuple[float, float]] = (0.10, 0.95)
 
 # === Palet Warna Visualisasi Peta ===
 ROUTE_COLORS: Final[dict[str, str]] = {
-    "primary": "#1D4ED8",      # Biru tegas untuk rute utama
-    "alternative_1": "#D97706", # Oranye amber untuk alternatif 1
-    "alternative_2": "#059669", # Hijau zamrud untuk alternatif 2
-    "alternative_3": "#7C3AED", # Ungu untuk alternatif 3
-    "alternative_4": "#DB2777", # Magenta untuk alternatif 4
+    "primary": "#1D4ED8",        # Biru tegas untuk rute utama
+    "alternative_1": "#D97706",  # Oranye amber untuk alternatif 1
+    "alternative_2": "#059669",  # Hijau zamrud untuk alternatif 2
+    "alternative_3": "#7C3AED",  # Ungu untuk alternatif 3
+    "alternative_4": "#DB2777",  # Magenta untuk alternatif 4
     "snap_connector": "#475569", # Abu-abu slate untuk garis akses snap
-    "boundary": "#0F172A",      # Garis batas wilayah operasional
+    "boundary": "#0F172A",       # Garis batas wilayah operasional
 }
 
 MAP_DEFAULT_ZOOM: Final[int] = 14

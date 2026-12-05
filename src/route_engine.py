@@ -4,7 +4,7 @@ Fitur utama:
 - Pencarian rute terpendek menggunakan Dijkstra berbasis bobot `length` (meter).
 - Pencarian rute alternatif menggunakan Yen's K-Shortest Loopless Paths
   melalui DiGraph turunan yang tetap memetakan `key` edge asli MultiDiGraph.
-- Ekstraksi geometri akurat sesuai `key` edge yang terpilih (bukan acak).
+- Ekstraksi geometri akurat sesuai `key` edge yang terpilih dan terverifikasi orientasinya.
 - Validasi ketat integritas path, loopless, arah edge, dan konsistensi jarak.
 """
 
@@ -16,6 +16,14 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Hashable, Iterable, List, Optional, Sequence, Tuple, Union
 
 import networkx as nx
+from pyproj import CRS
+
+from src.config import (
+    DEFAULT_K_CANDIDATES,
+    DEFAULT_MAX_ALTERNATIVES,
+    DEFAULT_MAX_DETOUR_RATIO,
+    DEFAULT_MAX_EDGE_OVERLAP_RATIO,
+)
 
 NodeId = Hashable
 EdgeKey = Hashable
@@ -57,10 +65,12 @@ class RouteResult:
     """Representasi terstruktur untuk satu rute (utama atau alternatif)."""
 
     route_id: str
+    route_name: str
     route_type: str  # "utama" | "alternatif"
     node_path: List[NodeId]
     edge_path: List[EdgeRef]
     geometry: List[Coordinate]
+    crs: Optional[str]
     total_distance_m: float
     total_distance_km: float
     edge_count: int
@@ -74,6 +84,16 @@ class RouteResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _get_graph_crs_str(graph: DirectedGraph) -> Optional[str]:
+    raw_crs = graph.graph.get("crs")
+    if raw_crs is None:
+        return None
+    try:
+        return CRS.from_user_input(raw_crs).to_string()
+    except Exception:
+        return str(raw_crs)
 
 
 def _validate_graph_and_nodes(
@@ -114,31 +134,50 @@ def _get_edge_data(
     return graph.edges[u, v]
 
 
+def _orient_coords_u_to_v(
+    coords: List[Coordinate],
+    u_data: dict[str, Any],
+    v_data: dict[str, Any],
+) -> List[Coordinate]:
+    """Pastikan urutan koordinat segmen bergerak dari node u menuju node v."""
+    if len(coords) < 2:
+        return coords
+    if not ({"x", "y"}.issubset(u_data) and {"x", "y"}.issubset(v_data)):
+        return coords
+
+    ux, uy = float(u_data["x"]), float(u_data["y"])
+    vx, vy = float(v_data["x"]), float(v_data["y"])
+    start = coords[0]
+    end = coords[-1]
+
+    forward_cost = math.hypot(start[0] - ux, start[1] - uy) + math.hypot(end[0] - vx, end[1] - vy)
+    reverse_cost = math.hypot(end[0] - ux, end[1] - uy) + math.hypot(start[0] - vx, start[1] - vy)
+
+    if reverse_cost + 1e-9 < forward_cost:
+        return list(reversed(coords))
+    return coords
+
+
 def _extract_edge_coords(
     graph: DirectedGraph,
     u: NodeId,
     v: NodeId,
     key: EdgeKey,
 ) -> List[Coordinate]:
-    """Mengekstrak urutan koordinat polyline untuk satu edge berdasarkan key asli.
-
-    Prioritas:
-    1. Atribut `geometry` berupa objek Shapely LineString (memiliki `.coords`).
-    2. Atribut `geometry` berupa sequence koordinat `[(x, y), ...]`.
-    3. Koordinat atribut node `(x, y)` dari node `u` dan `v` jika edge tidak
-       menyimpan atribut `geometry` (umum pada graf sintetis).
-    """
+    """Mengekstrak urutan koordinat polyline untuk satu edge berdasarkan key asli."""
     edge_data = _get_edge_data(graph, u, v, key)
     geom = edge_data.get("geometry")
+    u_data = graph.nodes[u]
+    v_data = graph.nodes[v]
 
     if geom is not None:
         if hasattr(geom, "coords"):
-            return [(float(pt[0]), float(pt[1])) for pt in geom.coords]
+            raw_coords = [(float(pt[0]), float(pt[1])) for pt in geom.coords]
+            return _orient_coords_u_to_v(raw_coords, u_data, v_data)
         if isinstance(geom, (list, tuple)) and len(geom) >= 2:
-            return [(float(pt[0]), float(pt[1])) for pt in geom]
+            raw_coords = [(float(pt[0]), float(pt[1])) for pt in geom]
+            return _orient_coords_u_to_v(raw_coords, u_data, v_data)
 
-    u_data = graph.nodes[u]
-    v_data = graph.nodes[v]
     if {"x", "y"}.issubset(u_data) and {"x", "y"}.issubset(v_data):
         return [
             (float(u_data["x"]), float(u_data["y"])),
@@ -148,16 +187,16 @@ def _extract_edge_coords(
     return []
 
 
+def _coords_close(a: Coordinate, b: Coordinate, tol: float = 1e-7) -> bool:
+    return math.isclose(a[0], b[0], abs_tol=tol) and math.isclose(a[1], b[1], abs_tol=tol)
+
+
 def extract_route_geometry(
     original_graph: DirectedGraph,
     edge_path: Sequence[EdgeRef],
     node_path: Optional[Sequence[NodeId]] = None,
 ) -> List[Coordinate]:
-    """Memetakan `edge_path` kembali ke polyline geometri pada graf asli.
-
-    Menggunakan `key` edge yang dipilih saat perhitungan bobot agar tidak
-    salah memilih edge paralel saat visualisasi.
-    """
+    """Memetakan `edge_path` kembali ke polyline geometri pada graf asli."""
     if not edge_path:
         if node_path and len(node_path) == 1:
             n_data = original_graph.nodes.get(node_path[0], {})
@@ -170,7 +209,7 @@ def extract_route_geometry(
         segment = _extract_edge_coords(original_graph, u, v, key)
         if not segment:
             continue
-        if polyline and polyline[-1] == segment[0]:
+        if polyline and _coords_close(polyline[-1], segment[0]):
             polyline.extend(segment[1:])
         else:
             polyline.extend(segment)
@@ -184,9 +223,8 @@ def build_routing_digraph(
 ) -> nx.DiGraph:
     """Membangun DiGraph turunan dari MultiDiGraph/DiGraph dengan mempertahankan arah.
 
-    Untuk setiap pasangan berarah (u, v) yang memiliki beberapa edge paralel,
-    fungsi ini memilih edge dengan bobot `weight` minimum dan menyimpan
-    `original_key` agar rute dapat dipetakan kembali ke edge asli.
+    Untuk setiap pasangan berarah (u, v) dengan edge paralel, memilih edge berbobot
+    minimum dan menyimpan `original_key` untuk pemetaan kembali ke graf asli.
     """
     if graph is None or graph.number_of_nodes() == 0:
         raise InvalidGraphError("Graf kosong tidak dapat dikonversi menjadi routing DiGraph.")
@@ -194,6 +232,7 @@ def build_routing_digraph(
         raise InvalidGraphError("Graf input harus berarah (DiGraph atau MultiDiGraph).")
 
     digraph = nx.DiGraph()
+    digraph.graph.update(graph.graph)
 
     for node, attrs in graph.nodes(data=True):
         digraph.add_node(node, **attrs)
@@ -203,12 +242,9 @@ def build_routing_digraph(
             graph.edges(keys=True, data=True)
         )
     else:
-        edge_iter = (
-            (u, v, 0, data) for u, v, data in graph.edges(data=True)
-        )
+        edge_iter = ((u, v, 0, data) for u, v, data in graph.edges(data=True))
 
     for u, v, key, data in edge_iter:
-        # Self-loop tidak relevan untuk loopless shortest path
         if u == v:
             continue
 
@@ -280,13 +316,7 @@ def calculate_edge_overlap(
     weight: str = "length",
     by_length: bool = True,
 ) -> float:
-    """Menghitung rasio overlap edge kandidat terhadap rute referensi (0.0 - 1.0).
-
-    - Jika `graph` diberikan dan `by_length=True`, overlap dihitung berdasarkan
-      proporsi panjang edge yang sama terhadap total panjang rute kandidat.
-    - Jika `graph` tidak diberikan atau `by_length=False`, overlap dihitung
-      berdasarkan jumlah edge yang sama dibagi total jumlah edge kandidat.
-    """
+    """Menghitung rasio overlap edge kandidat terhadap rute referensi (0.0 - 1.0)."""
     if not candidate_edge_path and not reference_edge_path:
         return 1.0
     if not candidate_edge_path or not reference_edge_path:
@@ -316,16 +346,7 @@ def validate_route(
     weight: str = "length",
     distance_tol: float = 1e-6,
 ) -> ValidationResult:
-    """Memvalidasi integritas struktural dan matematis sebuah rute.
-
-    Pemeriksaan:
-    1. `node_path` tidak kosong.
-    2. Tidak ada node berulang (loopless path).
-    3. Jumlah edge sama dengan `len(node_path) - 1`.
-    4. Setiap edge berurutan sesuai arah `(node_path[i], node_path[i+1])`
-       dan benar-benar ada pada `original_graph` dengan `key` yang sesuai.
-    5. Penjumlahan bobot edge sama dengan `expected_distance_m` (jika diberikan).
-    """
+    """Memvalidasi integritas struktural dan matematis sebuah rute."""
     errors: List[str] = []
 
     if not original_graph.is_directed():
@@ -397,6 +418,7 @@ def _build_route_result(
     routing_digraph: nx.DiGraph,
     node_path: List[NodeId],
     route_id: str,
+    route_name: str,
     route_type: str,
     primary_distance_m: Optional[float] = None,
     primary_edge_path: Optional[Sequence[EdgeRef]] = None,
@@ -417,7 +439,7 @@ def _build_route_result(
         if primary_distance_m > 0.0:
             detour_percentage = (detour_distance_m / primary_distance_m) * 100.0
         else:
-            detour_percentage = 0.0 if detour_distance_m == 0.0 else float("inf")
+            detour_percentage = 0.0
         edge_overlap_ratio = calculate_edge_overlap(
             candidate_edge_path=edge_path,
             reference_edge_path=primary_edge_path or [],
@@ -436,10 +458,12 @@ def _build_route_result(
 
     return RouteResult(
         route_id=route_id,
+        route_name=route_name,
         route_type=route_type,
         node_path=list(node_path),
         edge_path=edge_path,
         geometry=geometry,
+        crs=_get_graph_crs_str(original_graph),
         total_distance_m=round(total_distance_m, 4),
         total_distance_km=round(total_distance_m / 1000.0, 6),
         edge_count=len(edge_path),
@@ -460,10 +484,7 @@ def calculate_shortest_route(
     weight: str = "length",
     routing_digraph: Optional[nx.DiGraph] = None,
 ) -> RouteResult:
-    """Menghitung rute utama terpendek dengan algoritma Dijkstra pada graf berarah.
-
-    Tidak pernah mengembalikan rute garis lurus sebagai fallback.
-    """
+    """Menghitung rute utama terpendek dengan algoritma Dijkstra pada graf berarah."""
     _validate_graph_and_nodes(graph, origin, destination)
 
     digraph = routing_digraph if routing_digraph is not None else build_routing_digraph(graph, weight=weight)
@@ -480,6 +501,7 @@ def calculate_shortest_route(
         routing_digraph=digraph,
         node_path=node_path,
         route_id="route_primary",
+        route_name="Rute Utama (Dijkstra)",
         route_type="utama",
         weight=weight,
     )
@@ -490,23 +512,15 @@ def calculate_alternative_routes(
     origin: NodeId,
     destination: NodeId,
     primary_route: Optional[RouteResult] = None,
-    max_alternatives: int = 2,
-    k_candidates: int = 10,
-    max_overlap_ratio: float = 0.7,
-    max_detour_ratio: float = 1.5,
+    max_alternatives: int = DEFAULT_MAX_ALTERNATIVES,
+    k_candidates: int = DEFAULT_K_CANDIDATES,
+    max_overlap_ratio: float = DEFAULT_MAX_EDGE_OVERLAP_RATIO,
+    max_detour_ratio: float = DEFAULT_MAX_DETOUR_RATIO,
     weight: str = "length",
     overlap_by_length: bool = True,
     routing_digraph: Optional[nx.DiGraph] = None,
 ) -> List[RouteResult]:
-    """Menghitung rute alternatif menggunakan Yen's K-Shortest Loopless Paths.
-
-    Parameter:
-        max_alternatives: Jumlah maksimum rute alternatif yang dikembalikan.
-        k_candidates: Batas atas jumlah kandidat terpendek yang dievaluasi.
-        max_overlap_ratio: Batas maksimum overlap edge terhadap rute utama (0.0 - 1.0).
-        max_detour_ratio: Batas maksimum rasio jarak alternatif terhadap rute utama
-                          (misal 1.5 berarti maksimal 50% lebih jauh).
-    """
+    """Menghitung rute alternatif menggunakan Yen's K-Shortest Loopless Paths."""
     _validate_graph_and_nodes(graph, origin, destination)
 
     if max_alternatives <= 0 or k_candidates <= 0 or origin == destination:
@@ -534,7 +548,6 @@ def calculate_alternative_routes(
     seen_edge_paths = {tuple(primary_route.edge_path)}
 
     try:
-        # nx.shortest_simple_paths pada DiGraph berbobot menggunakan algoritma Yen
         path_generator = nx.shortest_simple_paths(
             digraph,
             source=origin,
@@ -542,19 +555,16 @@ def calculate_alternative_routes(
             weight=weight,
         )
 
-        # Ambil maksimal k_candidates + 1 (karena kandidat pertama umumnya rute utama)
         for candidate_nodes in itertools.islice(path_generator, k_candidates + 1):
             if len(alternatives) >= max_alternatives:
                 break
 
-            # Pastikan loopless
             if len(candidate_nodes) != len(set(candidate_nodes)):
                 continue
 
             candidate_edge_path = map_node_path_to_edge_path(digraph, candidate_nodes)
             edge_signature = tuple(candidate_edge_path)
 
-            # Filter kandidat identik dengan rute utama atau alternatif terpilih
             if edge_signature in seen_edge_paths:
                 continue
 
@@ -562,12 +572,9 @@ def calculate_alternative_routes(
                 graph, candidate_edge_path, weight=weight
             )
 
-            # Karena Yen menghasilkan path berurutan dari terpendek ke terpanjang,
-            # kandidat berikutnya pasti >= jarak saat ini sehingga dapat dihentikan dini.
             if primary_distance_m > 0.0 and candidate_distance_m > max_allowed_distance_m:
                 break
 
-            # Hitung overlap terhadap rute utama
             overlap_with_primary = calculate_edge_overlap(
                 candidate_edge_path=candidate_edge_path,
                 reference_edge_path=primary_route.edge_path,
@@ -578,7 +585,6 @@ def calculate_alternative_routes(
             if overlap_with_primary > max_overlap_ratio:
                 continue
 
-            # Hindari alternatif yang terlalu mirip dengan alternatif yang sudah dipilih
             too_similar_to_selected = any(
                 calculate_edge_overlap(
                     candidate_edge_path=candidate_edge_path,
@@ -593,11 +599,13 @@ def calculate_alternative_routes(
             if too_similar_to_selected:
                 continue
 
+            alt_idx = len(alternatives) + 1
             route_result = _build_route_result(
                 original_graph=graph,
                 routing_digraph=digraph,
                 node_path=list(candidate_nodes),
-                route_id=f"route_alt_{len(alternatives) + 1}",
+                route_id=f"route_alt_{alt_idx}",
+                route_name=f"Alternatif #{alt_idx}",
                 route_type="alternatif",
                 primary_distance_m=primary_distance_m,
                 primary_edge_path=primary_route.edge_path,
@@ -619,10 +627,10 @@ def calculate_routes(
     graph: DirectedGraph,
     origin: NodeId,
     destination: NodeId,
-    max_alternatives: int = 2,
-    k_candidates: int = 10,
-    max_overlap_ratio: float = 0.7,
-    max_detour_ratio: float = 1.5,
+    max_alternatives: int = DEFAULT_MAX_ALTERNATIVES,
+    k_candidates: int = DEFAULT_K_CANDIDATES,
+    max_overlap_ratio: float = DEFAULT_MAX_EDGE_OVERLAP_RATIO,
+    max_detour_ratio: float = DEFAULT_MAX_DETOUR_RATIO,
     weight: str = "length",
     overlap_by_length: bool = True,
 ) -> List[RouteResult]:

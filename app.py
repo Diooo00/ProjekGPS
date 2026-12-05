@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from src.config import APP_SHORT_TITLE, APP_VERSION, ensure_directories
 from src.ui_pages import (
     render_dashboard_page,
     render_data_area_page,
@@ -10,8 +11,10 @@ from src.ui_pages import (
 )
 from src.ui_state import init_session_state
 
+ensure_directories()
+
 st.set_page_config(
-    page_title="Sistem Simulasi Rute Pengantaran Berbasis Graf",
+    page_title=f"{APP_SHORT_TITLE} ({APP_VERSION})",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -93,8 +96,9 @@ with st.sidebar:
     if g_status["loaded"]:
         st.success(f"Wilayah aktif:\n{st.session_state['active_area_name']}")
         st.caption(
+            f"Luas: {st.session_state['active_area_km2']:.2f} km²\n"
             f"Node: {g_status['node_count']:,} | Edge: {g_status['edge_count']:,}\n"
-            f"Restoran: {len(st.session_state['restaurants'])}"
+            f"Restoran: {len(st.session_state['restaurants']):,}"
         )
     else:
         st.info("Belum ada wilayah dimuat.")
@@ -110,7 +114,7 @@ pill_text = f"Jaringan Siap — {area_label}" if is_loaded else "Menunggu Pemuat
 st.markdown(
     f"""
     <div class="app-header">
-        <p class="app-header-title">Sistem Simulasi Rute Pengantaran &amp; Rute Alternatif</p>
+        <p class="app-header-title">Sistem Simulasi Rute Pengantaran & Rute Alternatif</p>
         <p class="app-header-sub">
             Analisis jaringan jalan OpenStreetMap dengan Edge Snapping, Dijkstra, dan Yen's K-Shortest Paths
         </p>

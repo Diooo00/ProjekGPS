@@ -1,8 +1,10 @@
+"""Visualisasi peta interaktif Folium + Streamlit-Folium dengan penanganan multi-CRS."""
+
 from __future__ import annotations
 
 import html
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import folium
 import networkx as nx
@@ -12,33 +14,27 @@ from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, P
 from shapely.ops import transform as shapely_transform
 from streamlit_folium import st_folium
 
-try:
-    from src.simulation import CustomerPoint, DeliveryOrder, Restaurant
-except ImportError:  # Fallback bila modul dijalankan di luar root package
-    CustomerPoint = Any  # type: ignore[misc, assignment]
-    DeliveryOrder = Any  # type: ignore[misc, assignment]
-    Restaurant = Any  # type: ignore[misc, assignment]
-
+from src.config import CRS_WGS84, MAP_DEFAULT_ZOOM, OSM_ATTRIBUTION, ROUTE_COLORS
 
 PolygonLike = Union[Polygon, MultiPolygon, Sequence[Tuple[float, float]]]
 
 
 # ---------------------------------------------------------------------------
-# Palet Warna & Konfigurasi Tampilan
+# Palet Warna & Konfigurasi Tampilan (sinkron dengan src/config.py)
 # ---------------------------------------------------------------------------
 
-PRIMARY_ROUTE_COLOR = "#1D4ED8"  # Biru tua menonjol (rute utama)
+PRIMARY_ROUTE_COLOR = ROUTE_COLORS["primary"]
 ALTERNATIVE_ROUTE_COLORS: Tuple[str, ...] = (
-    "#EA580C",  # Oranye
-    "#7C3AED",  # Ungu
-    "#0D9488",  # Teal
-    "#DB2777",  # Magenta
-    "#CA8A04",  # Kuning gelap
+    ROUTE_COLORS["alternative_1"],
+    ROUTE_COLORS["alternative_2"],
+    ROUTE_COLORS["alternative_3"],
+    ROUTE_COLORS["alternative_4"],
+    "#CA8A04",
 )
-SNAP_CONNECTOR_COLOR = "#475569"
+SNAP_CONNECTOR_COLOR = ROUTE_COLORS["snap_connector"]
 SNAP_NODE_FILL = "#FACC15"
 SNAP_NODE_BORDER = "#0F172A"
-AREA_BORDER_COLOR = "#334155"
+AREA_BORDER_COLOR = ROUTE_COLORS["boundary"]
 AREA_FILL_COLOR = "#64748B"
 ROAD_NETWORK_COLOR = "#9CA3AF"
 
@@ -50,7 +46,7 @@ class MapLayerConfig:
     show_snapping: bool = True
     show_alternatives: bool = True
     show_legend: bool = True
-    max_road_edges: int = 2500  # Batas edge agar peta tidak terlalu berat/penuh
+    max_road_edges: int = 2500
 
 
 # ---------------------------------------------------------------------------
@@ -67,12 +63,22 @@ def _build_to_wgs84_transformer(source_crs: Optional[Union[str, int, CRS]]) -> O
     return Transformer.from_crs(crs_obj, CRS.from_epsg(4326), always_xy=True)
 
 
+def _resolve_graph_crs(
+    graph: Optional[nx.Graph],
+    graph_crs: Optional[Union[str, int, CRS]] = None,
+) -> Optional[Union[str, int, CRS]]:
+    if graph_crs is not None:
+        return graph_crs
+    if graph is not None and graph.graph.get("crs") is not None:
+        return graph.graph.get("crs")
+    return CRS_WGS84
+
+
 def _xy_to_latlon(
     x: float,
     y: float,
     transformer: Optional[Transformer] = None,
 ) -> List[float]:
-    """Konversi titik (x, y) dari source_crs ke format Folium [lat, lon] EPSG:4326."""
     if transformer is not None:
         lon, lat = transformer.transform(float(x), float(y))
     else:
@@ -111,21 +117,25 @@ def _format_distance(distance_m: Optional[float]) -> str:
     return f"{distance_m:.1f} m"
 
 
+def _looks_projected_xy(points: Sequence[Tuple[float, float]]) -> bool:
+    for x, y in points:
+        if abs(x) > 180.0 or abs(y) > 90.0:
+            return True
+    return False
+
+
 def _extract_route_latlon_coords(
     route: Dict[str, Any],
     graph: Optional[nx.Graph] = None,
-    transformer: Optional[Transformer] = None,
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
+    graph_crs: Optional[Union[str, int, CRS]] = None,
 ) -> List[List[float]]:
-    """
-    Ambil koordinat [lat, lon] rute dengan prioritas:
-    1. Field `geometry` yang sudah dipilih route_engine (list koordinat / LineString).
-    2. Atribut `geometry` tiap edge di `graph` berdasarkan `edge_path`.
-    3. Fallback koordinat node pada `node_path` bila edge geometry tidak tersedia.
-    """
+    """Ambil koordinat [lat, lon] rute secara akurat dengan deteksi CRS otomatis."""
     geom = route.get("geometry")
     xy_points: List[Tuple[float, float]] = []
+    used_graph_coords = False
 
-    # Prioritas 1: geometry langsung dari route_engine
+    # Prioritas 1: geometry langsung dari route_engine / DeliveryOrder
     if geom is not None:
         if isinstance(geom, LineString):
             xy_points = [(float(x), float(y)) for x, y in geom.coords]
@@ -142,12 +152,17 @@ def _extract_route_latlon_coords(
 
     # Prioritas 2: rekonstruksi dari edge_path di graph
     if len(xy_points) < 2 and graph is not None and route.get("edge_path"):
+        used_graph_coords = True
         for edge_item in route["edge_path"]:
             if len(edge_item) == 3:
                 u, v, key = edge_item
+                if not graph.has_edge(u, v, key=key):
+                    continue
                 edge_data = graph.get_edge_data(u, v, key) or {}
             else:
                 u, v = edge_item[0], edge_item[1]
+                if not graph.has_edge(u, v):
+                    continue
                 raw = graph.get_edge_data(u, v) or {}
                 edge_data = next(iter(raw.values()), {}) if graph.is_multigraph() else raw
 
@@ -165,12 +180,27 @@ def _extract_route_latlon_coords(
 
     # Prioritas 3: fallback node_path
     if len(xy_points) < 2 and graph is not None and route.get("node_path"):
+        used_graph_coords = True
         for nid in route["node_path"]:
             if nid in graph.nodes:
                 ndata = graph.nodes[nid]
                 if "x" in ndata and "y" in ndata:
                     xy_points.append((float(ndata["x"]), float(ndata["y"])))
 
+    if not xy_points:
+        return []
+
+    resolved_graph_crs = _resolve_graph_crs(graph, graph_crs)
+    if used_graph_coords:
+        active_crs = resolved_graph_crs
+    elif route.get("crs") is not None:
+        active_crs = route.get("crs")
+    elif _looks_projected_xy(xy_points):
+        active_crs = resolved_graph_crs
+    else:
+        active_crs = source_crs
+
+    transformer = _build_to_wgs84_transformer(active_crs)
     return [_xy_to_latlon(x, y, transformer) for x, y in xy_points]
 
 
@@ -180,12 +210,9 @@ def _extract_route_latlon_coords(
 
 def create_base_map(
     center_latlon: Tuple[float, float] = (-7.7956, 110.3695),
-    zoom_start: int = 14,
+    zoom_start: int = MAP_DEFAULT_ZOOM,
 ) -> folium.Map:
-    """
-    Buat peta dasar Folium dengan attribution OpenStreetMap yang terlihat.
-    Koordinat center wajib [latitude, longitude].
-    """
+    """Buat peta dasar Folium dengan attribution OpenStreetMap."""
     m = folium.Map(
         location=[float(center_latlon[0]), float(center_latlon[1])],
         zoom_start=zoom_start,
@@ -196,7 +223,7 @@ def create_base_map(
     folium.TileLayer(
         tiles="OpenStreetMap",
         name="OpenStreetMap",
-        attr="&copy; <a href='https://www.openstreetmap.org/copyright'>OpenStreetMap</a> contributors",
+        attr=f"© <a href='https://www.openstreetmap.org/copyright'>{OSM_ATTRIBUTION}</a>",
         control=False,
     ).add_to(m)
     return m
@@ -205,11 +232,11 @@ def create_base_map(
 def add_area_layer(
     fmap: folium.Map,
     polygon: PolygonLike,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
     layer_name: str = "Wilayah Operasional",
     show: bool = True,
 ) -> List[List[float]]:
-    """Tambahkan batas polygon wilayah operasional (dikonversi ke EPSG:4326)."""
+    """Tambahkan batas polygon wilayah operasional."""
     transformer = _build_to_wgs84_transformer(source_crs)
     poly_wgs84 = _geometry_to_wgs84(_normalize_polygon(polygon), transformer)
 
@@ -235,19 +262,17 @@ def add_area_layer(
 def add_road_network_layer(
     fmap: folium.Map,
     graph: nx.Graph,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    graph_crs: Optional[Union[str, int, CRS]] = None,
     layer_name: str = "Jaringan Jalan",
     show: bool = False,
     max_edges: int = 2500,
 ) -> None:
-    """
-    Tambahkan layer jaringan jalan opsional (tipis & transparan agar peta tetap terbaca).
-    Menggunakan edge geometry bila tersedia.
-    """
+    """Tambahkan layer jaringan jalan opsional (menggunakan CRS graf)."""
     if graph is None or graph.number_of_edges() == 0:
         return
 
-    transformer = _build_to_wgs84_transformer(source_crs)
+    resolved_crs = _resolve_graph_crs(graph, graph_crs)
+    transformer = _build_to_wgs84_transformer(resolved_crs)
     group = folium.FeatureGroup(name=layer_name, show=show)
 
     for idx, (u, v, data) in enumerate(graph.edges(data=True)):
@@ -280,24 +305,29 @@ def add_restaurant_markers(
     fmap: folium.Map,
     restaurants: Sequence[Any],
     selected_restaurant_id: Optional[str] = None,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
     layer_name: str = "Restoran",
     show: bool = True,
 ) -> List[List[float]]:
-    """Tambahkan marker khusus restoran (restoran terpilih dibedakan warnanya)."""
+    """Tambahkan marker restoran (restoran terpilih dibedakan warnanya)."""
     transformer = _build_to_wgs84_transformer(source_crs)
     group = folium.FeatureGroup(name=layer_name, show=show)
     bounds_pts: List[List[float]] = []
 
     for rest in restaurants:
         rx = _extract_attr(rest, "x")
+        if rx is None:
+            rx = _extract_attr(rest, "lon")
         ry = _extract_attr(rest, "y")
+        if ry is None:
+            ry = _extract_attr(rest, "lat")
         if rx is None or ry is None:
             continue
 
         rest_id = str(_extract_attr(rest, "restaurant_id", ""))
         name = html.escape(str(_extract_attr(rest, "name", "Restoran")))
-        source = html.escape(str(_extract_attr(rest, "source", "manual")))
+        source = html.escape(str(_extract_attr(rest, "source", "manual")).upper())
+        snap_dist = _extract_attr(rest, "snap_distance_m")
         is_selected = selected_restaurant_id is not None and rest_id == str(selected_restaurant_id)
 
         latlon = _xy_to_latlon(rx, ry, transformer)
@@ -307,7 +337,8 @@ def add_restaurant_markers(
             f"<b>{name}</b><br>"
             f"ID: <code>{html.escape(rest_id)}</code><br>"
             f"Sumber: {source}<br>"
-            f"Koordinat: {latlon[0]:.5f}, {latlon[1]:.5f}"
+            f"Koordinat: {latlon[0]:.5f}, {latlon[1]:.5f}<br>"
+            f"Jarak snap: {_format_distance(snap_dist)}"
         )
         folium.Marker(
             location=latlon,
@@ -327,11 +358,11 @@ def add_restaurant_markers(
 def add_customer_marker(
     fmap: folium.Map,
     customers: Union[Any, Sequence[Any]],
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
     layer_name: str = "Pelanggan",
     show: bool = True,
 ) -> List[List[float]]:
-    """Tambahkan satu atau beberapa marker khusus pelanggan (posisi asli)."""
+    """Tambahkan satu atau beberapa marker pelanggan (posisi asli)."""
     customer_list = list(customers) if isinstance(customers, (list, tuple)) else [customers]
     transformer = _build_to_wgs84_transformer(source_crs)
     group = folium.FeatureGroup(name=layer_name, show=show)
@@ -371,16 +402,11 @@ def add_customer_marker(
 def add_snap_connectors(
     fmap: folium.Map,
     entities: Sequence[Tuple[str, Optional[Tuple[float, float]], Optional[Tuple[float, float]], Optional[float]]],
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
     layer_name: str = "Titik & Garis Snapping",
     show: bool = True,
 ) -> List[List[float]]:
-    """
-    Tampilkan titik hasil snapping dan garis penghubung titik asli -> titik snapped.
-    Menggunakan garis putus-putus tersendiri agar tidak tercampur dengan rute jalan.
-
-    Format item `entities`: (label, original_xy, snapped_xy, snap_distance_m).
-    """
+    """Tampilkan titik hasil edge snapping dan garis akses putus-putus."""
     transformer = _build_to_wgs84_transformer(source_crs)
     group = folium.FeatureGroup(name=layer_name, show=show)
     bounds_pts: List[List[float]] = []
@@ -396,7 +422,6 @@ def add_snap_connectors(
         safe_label = html.escape(label)
         dist_text = _format_distance(snap_dist_m)
 
-        # Garis penghubung snap (terpisah dari panjang rute jaringan jalan)
         folium.PolyLine(
             locations=[orig_latlon, snap_latlon],
             color=SNAP_CONNECTOR_COLOR,
@@ -406,7 +431,6 @@ def add_snap_connectors(
             tooltip=f"Garis Snap ({safe_label}): {dist_text} — di luar jarak jaringan jalan",
         ).add_to(group)
 
-        # Titik hasil snapping di jaringan jalan
         folium.CircleMarker(
             location=snap_latlon,
             radius=5,
@@ -434,16 +458,12 @@ def add_route_layers(
     primary_route: Optional[Dict[str, Any]],
     alternative_routes: Sequence[Dict[str, Any]] = (),
     graph: Optional[nx.Graph] = None,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
+    graph_crs: Optional[Union[str, int, CRS]] = None,
     show_alternatives: bool = True,
     focused_route_id: Optional[str] = None,
 ) -> Tuple[List[List[float]], List[Dict[str, Any]]]:
-    """
-    Gambar rute alternatif dan rute utama.
-    Jika `focused_route_id` diisi (bukan None / "ALL"), rute tersebut disorot tebal
-    sedangkan rute lain diredupkan agar mudah dibandingkan tanpa menghitung ulang.
-    """
-    transformer = _build_to_wgs84_transformer(source_crs)
+    """Gambar rute alternatif dan rute utama dengan dukungan sorotan fokus."""
     bounds_pts: List[List[float]] = []
     legend_entries: List[Dict[str, Any]] = []
     has_focus = focused_route_id not in (None, "", "ALL")
@@ -452,14 +472,16 @@ def add_route_layers(
     if alternative_routes:
         alt_group = folium.FeatureGroup(name="Rute Alternatif", show=show_alternatives)
         for idx, route in enumerate(alternative_routes, start=1):
-            coords = _extract_route_latlon_coords(route, graph=graph, transformer=transformer)
+            coords = _extract_route_latlon_coords(
+                route, graph=graph, source_crs=source_crs, graph_crs=graph_crs
+            )
             if len(coords) < 2:
                 continue
             bounds_pts.extend(coords)
 
             color = ALTERNATIVE_ROUTE_COLORS[(idx - 1) % len(ALTERNATIVE_ROUTE_COLORS)]
-            route_id = str(route.get("route_id") or f"alt_{idx}")
-            route_name = str(route.get("route_name") or f"Rute Alternatif {idx}")
+            route_id = str(route.get("route_id") or f"route_alt_{idx}")
+            route_name = str(route.get("route_name") or f"Alternatif #{idx}")
             dist_m = route.get("total_distance_m")
             detour_m = route.get("detour_distance_m")
             detour_pct = route.get("detour_percentage")
@@ -475,7 +497,7 @@ def add_route_layers(
             dash_array = None if is_focused else "8, 6"
 
             popup_html = (
-                f"<b>{html.escape(route_name)}</b> (Alternatif #{idx})<br>"
+                f"<b>{html.escape(route_name)}</b><br>"
                 f"Jarak jaringan jalan: <b>{dist_label}</b>"
                 f"{detour_info}"
             )
@@ -492,7 +514,7 @@ def add_route_layers(
             if show_alternatives:
                 legend_entries.append(
                     {
-                        "label": f"Alternatif #{idx} ({dist_label})",
+                        "label": f"{route_name} ({dist_label})",
                         "color": color,
                         "dashed": not is_focused,
                     }
@@ -502,12 +524,12 @@ def add_route_layers(
     # 2. Rute Utama
     if primary_route:
         primary_coords = _extract_route_latlon_coords(
-            primary_route, graph=graph, transformer=transformer
+            primary_route, graph=graph, source_crs=source_crs, graph_crs=graph_crs
         )
         if len(primary_coords) >= 2:
             bounds_pts.extend(primary_coords)
             primary_group = folium.FeatureGroup(name="Rute Utama", show=True)
-            route_id = str(primary_route.get("route_id") or "primary")
+            route_id = str(primary_route.get("route_id") or "route_primary")
             route_name = str(primary_route.get("route_name") or "Rute Utama")
             dist_label = _format_distance(primary_route.get("total_distance_m"))
 
@@ -516,7 +538,7 @@ def add_route_layers(
             opacity = 0.98 if is_focused else 0.35
 
             popup_html = (
-                f"<b>{html.escape(route_name)}</b> (Rute Utama)<br>"
+                f"<b>{html.escape(route_name)}</b><br>"
                 f"Jarak jaringan jalan: <b>{dist_label}</b>"
             )
             folium.PolyLine(
@@ -524,7 +546,7 @@ def add_route_layers(
                 color=PRIMARY_ROUTE_COLOR,
                 weight=weight,
                 opacity=opacity,
-                tooltip=f"Rute Utama ({route_name}) — {dist_label}",
+                tooltip=f"{route_name} — {dist_label}",
                 popup=folium.Popup(popup_html, max_width=280),
             ).add_to(primary_group)
             primary_group.add_to(fmap)
@@ -575,7 +597,7 @@ def add_route_legend(
     )
     items_html.append(
         "<div style='margin-top:6px;border-top:1px solid #E2E8F0;padding-top:4px;font-size:11px;color:#334155;'>"
-        "<b>Marker:</b> Merah = Restoran &nbsp;|&nbsp; Hijau = Pelanggan &nbsp;|&nbsp; Kuning = Titik Snap"
+        "<b>Marker:</b> Merah = Restoran  |  Hijau = Pelanggan  |  Kuning = Titik Snap"
         "</div>"
     )
 
@@ -613,15 +635,10 @@ def add_route_legend(
 def extract_validated_map_click(
     map_output: Optional[Dict[str, Any]],
     polygon: Optional[PolygonLike] = None,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
     last_processed_click: Optional[Tuple[float, float]] = None,
 ) -> Dict[str, Any]:
-    """
-    Proses hasil klik `st_folium` secara terkontrol:
-    - Mengabaikan klik yang sama dengan klik terakhir agar tidak memicu loop state.
-    - Memvalidasi apakah titik klik berada di dalam polygon operasional (EPSG:4326).
-    - Mengembalikan koordinat dalam format (x=lon, y=lat) yang konsisten dengan simulation.py.
-    """
+    """Proses hasil klik `st_folium` dengan pencegahan loop & validasi polygon."""
     if not map_output or not map_output.get("last_clicked"):
         return {"has_new_click": False, "is_valid": False, "coords_xy": None, "reason": None}
 
@@ -635,7 +652,7 @@ def extract_validated_map_click(
     if polygon is not None:
         transformer = _build_to_wgs84_transformer(source_crs)
         poly_wgs84 = _geometry_to_wgs84(_normalize_polygon(polygon), transformer)
-        if not poly_wgs84.contains(Point(lon, lat)):
+        if not poly_wgs84.covers(Point(lon, lat)):
             return {
                 "has_new_click": True,
                 "is_valid": False,
@@ -662,15 +679,19 @@ def build_delivery_map(
     selected_restaurant: Optional[Any] = None,
     customer: Optional[Any] = None,
     order: Optional[Any] = None,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
+    graph_crs: Optional[Union[str, int, CRS]] = None,
     layer_config: Optional[MapLayerConfig] = None,
     default_center_latlon: Tuple[float, float] = (-7.7956, 110.3695),
     focused_route_id: Optional[str] = None,
 ) -> folium.Map:
-    """Bangun objek `folium.Map` lengkap dengan seluruh layer, fit_bounds, dan legenda."""
+    """Bangun objek `folium.Map` lengkap dengan layer, fokus bounds, dan legenda."""
     cfg = layer_config or MapLayerConfig()
     fmap = create_base_map(center_latlon=default_center_latlon)
-    fit_points: List[List[float]] = []
+    resolved_graph_crs = _resolve_graph_crs(graph, graph_crs)
+
+    area_fit_points: List[List[float]] = []
+    focus_fit_points: List[List[float]] = []
 
     if polygon is not None:
         area_bounds = add_area_layer(
@@ -679,13 +700,13 @@ def build_delivery_map(
             source_crs=source_crs,
             show=cfg.show_area,
         )
-        fit_points.extend(area_bounds)
+        area_fit_points.extend(area_bounds)
 
     if graph is not None and cfg.show_road_network:
         add_road_network_layer(
             fmap,
             graph=graph,
-            source_crs=source_crs,
+            graph_crs=resolved_graph_crs,
             show=True,
             max_edges=cfg.max_road_edges,
         )
@@ -701,17 +722,23 @@ def build_delivery_map(
         alternative_routes=alternative_routes,
         graph=graph,
         source_crs=source_crs,
+        graph_crs=resolved_graph_crs,
         show_alternatives=cfg.show_alternatives,
         focused_route_id=focused_route_id,
     )
-    fit_points.extend(route_bounds)
+    focus_fit_points.extend(route_bounds)
 
     if cfg.show_snapping:
         snap_entities: List[
             Tuple[str, Optional[Tuple[float, float]], Optional[Tuple[float, float]], Optional[float]]
         ] = []
         if active_rest is not None:
-            rx, ry = _extract_attr(active_rest, "x"), _extract_attr(active_rest, "y")
+            rx = _extract_attr(active_rest, "x")
+            if rx is None:
+                rx = _extract_attr(active_rest, "lon")
+            ry = _extract_attr(active_rest, "y")
+            if ry is None:
+                ry = _extract_attr(active_rest, "lat")
             r_snap = _extract_attr(active_rest, "snapped_coords")
             r_dist = _extract_attr(active_rest, "snap_distance_m")
             if rx is not None and ry is not None and r_snap is not None:
@@ -733,7 +760,10 @@ def build_delivery_map(
                 source_crs=source_crs,
                 show=True,
             )
-            fit_points.extend(snap_bounds)
+            if route_bounds:
+                focus_fit_points.extend(snap_bounds)
+            else:
+                area_fit_points.extend(snap_bounds)
 
     all_restaurants = list(restaurants)
     if active_rest is not None:
@@ -744,39 +774,42 @@ def build_delivery_map(
         active_rest_id = None
 
     if all_restaurants:
-        fit_points.extend(
-            add_restaurant_markers(
-                fmap,
-                restaurants=all_restaurants,
-                selected_restaurant_id=active_rest_id,
-                source_crs=source_crs,
-            )
+        rest_bounds = add_restaurant_markers(
+            fmap,
+            restaurants=all_restaurants,
+            selected_restaurant_id=active_rest_id,
+            source_crs=source_crs,
         )
+        area_fit_points.extend(rest_bounds)
 
     if active_cust is not None:
-        fit_points.extend(
-            add_customer_marker(
-                fmap,
-                customers=active_cust,
-                source_crs=source_crs,
-            )
+        cust_bounds = add_customer_marker(
+            fmap,
+            customers=active_cust,
+            source_crs=source_crs,
         )
+        area_fit_points.extend(cust_bounds)
+        if route_bounds:
+            focus_fit_points.extend(cust_bounds)
 
     folium.LayerControl(collapsed=True).add_to(fmap)
     if cfg.show_legend:
         add_route_legend(fmap, legend_entries, show_snapping=cfg.show_snapping)
 
+    # Jika rute sudah ada, fokuskan zoom ke rute aktif; jika belum, ke seluruh wilayah
+    fit_points = focus_fit_points if focus_fit_points else area_fit_points
     if fit_points:
         lats = [p[0] for p in fit_points]
         lons = [p[1] for p in fit_points]
         sw = [min(lats), min(lons)]
         ne = [max(lats), max(lons)]
         if sw != ne:
-            fmap.fit_bounds([sw, ne], padding=(30, 30))
+            fmap.fit_bounds([sw, ne], padding=(35, 35))
         else:
             fmap.location = sw
 
     return fmap
+
 
 def render_delivery_map(
     polygon: Optional[PolygonLike] = None,
@@ -785,7 +818,8 @@ def render_delivery_map(
     selected_restaurant: Optional[Any] = None,
     customer: Optional[Any] = None,
     order: Optional[Any] = None,
-    source_crs: Optional[Union[str, int, CRS]] = "EPSG:4326",
+    source_crs: Optional[Union[str, int, CRS]] = CRS_WGS84,
+    graph_crs: Optional[Union[str, int, CRS]] = None,
     layer_config: Optional[MapLayerConfig] = None,
     enable_click_input: bool = False,
     map_key: str = "delivery_main_map",
@@ -800,6 +834,7 @@ def render_delivery_map(
         customer=customer,
         order=order,
         source_crs=source_crs,
+        graph_crs=graph_crs,
         layer_config=layer_config,
         focused_route_id=focused_route_id,
     )
