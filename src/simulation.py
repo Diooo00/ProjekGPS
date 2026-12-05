@@ -30,6 +30,7 @@ from src.config import (
     DEFAULT_MAX_EDGE_OVERLAP_RATIO,
     DEFAULT_MAX_SAMPLING_ATTEMPTS,
     DEFAULT_MAX_SNAP_DISTANCE_M,
+    DEFAULT_MIN_SEPARATION_M,
     REVERSE_EDGE_MATCH_TOLERANCE_M,
     SNAP_ENDPOINT_EPSILON_M,
 )
@@ -243,6 +244,36 @@ def _haversine_m(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
     return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
+def _compute_point_distance_m(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+) -> float:
+    """Hitung jarak dua titik (meter) sesuai CRS sumber (Haversine untuk geografis, Euclidean untuk metrik)."""
+    if source_crs is not None:
+        crs_obj = CRS.from_user_input(source_crs)
+        if crs_obj.is_geographic:
+            return _haversine_m(p1[0], p1[1], p2[0], p2[1])
+    return math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+
+
+def _extract_restaurant_coords(
+    restaurant: Optional[Union[Restaurant, Dict[str, Any]]],
+) -> Optional[Tuple[float, float]]:
+    if restaurant is None:
+        return None
+    if isinstance(restaurant, Restaurant):
+        if restaurant.x is None or restaurant.y is None:
+            return None
+        return (float(restaurant.x), float(restaurant.y))
+    if isinstance(restaurant, dict):
+        rx, ry = restaurant.get("x"), restaurant.get("y")
+        if rx is None or ry is None:
+            return None
+        return (float(rx), float(ry))
+    return None
+
+
 def _build_oriented_edge_linestring(
     graph: nx.Graph,
     u: Any,
@@ -446,8 +477,10 @@ def validate_and_snap_customer(
     max_snap_distance_m: float = DEFAULT_MAX_SNAP_DISTANCE_M,
     customer_id: Optional[str] = None,
     source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+    restaurant: Optional[Union[Restaurant, Dict[str, Any]]] = None,
+    min_separation_m: float = 0.0,
 ) -> CustomerPoint:
-    """Validasi lokasi pelanggan (di dalam polygon + edge snapping dalam ambang jarak)."""
+    """Validasi lokasi pelanggan (dalam polygon, jarak minimum dari restoran, & edge snapping)."""
     cid = customer_id or f"CUST-{uuid.uuid4().hex[:6].upper()}"
     orig = (float(coords[0]), float(coords[1]))
 
@@ -459,6 +492,29 @@ def validate_and_snap_customer(
             status="rejected_outside_polygon",
             rejection_reason="Titik pelanggan berada di luar batas polygon wilayah operasional.",
         )
+
+    rest_coords = _extract_restaurant_coords(restaurant)
+    if rest_coords is not None:
+        sep_m = _compute_point_distance_m(orig, rest_coords, source_crs=source_crs)
+        if sep_m <= 1e-6:
+            return CustomerPoint(
+                customer_id=cid,
+                original_coords=orig,
+                is_valid=False,
+                status="rejected_identical_to_restaurant",
+                rejection_reason="Titik pelanggan identik dengan lokasi restoran asal.",
+            )
+        if min_separation_m > 0.0 and sep_m < float(min_separation_m):
+            return CustomerPoint(
+                customer_id=cid,
+                original_coords=orig,
+                is_valid=False,
+                status="rejected_too_close_to_restaurant",
+                rejection_reason=(
+                    f"Jarak titik pelanggan ke restoran ({sep_m:.1f} m) lebih kecil dari "
+                    f"batas jarak minimum ({float(min_separation_m):.1f} m)."
+                ),
+            )
 
     if graph is None or graph.number_of_edges() == 0:
         return CustomerPoint(
@@ -510,6 +566,8 @@ def generate_random_customers(
     max_snap_distance_m: float = DEFAULT_MAX_SNAP_DISTANCE_M,
     max_attempts_per_customer: int = DEFAULT_MAX_SAMPLING_ATTEMPTS,
     source_crs: Optional[Union[str, CRS]] = CRS_WGS84,
+    restaurant: Optional[Union[Restaurant, Dict[str, Any]]] = None,
+    min_separation_m: float = DEFAULT_MIN_SEPARATION_M,
 ) -> Dict[str, Any]:
     """Generate titik pelanggan acak terkontrol (deterministic seed + rejection sampling)."""
     poly = _normalize_polygon(polygon)
@@ -518,6 +576,7 @@ def generate_random_customers(
 
     valid_customers: List[CustomerPoint] = []
     rejected_count = 0
+    rejection_reasons: Dict[str, int] = {}
     total_attempts = 0
     max_total_attempts = max(count, 1) * max(max_attempts_per_customer, 1)
 
@@ -528,6 +587,9 @@ def generate_random_customers(
 
         if not poly.covers(Point(rx, ry)):
             rejected_count += 1
+            rejection_reasons["rejected_outside_polygon"] = (
+                rejection_reasons.get("rejected_outside_polygon", 0) + 1
+            )
             continue
 
         cid = f"CUST-{len(valid_customers) + 1:03d}"
@@ -538,11 +600,14 @@ def generate_random_customers(
             max_snap_distance_m=max_snap_distance_m,
             customer_id=cid,
             source_crs=source_crs,
+            restaurant=restaurant,
+            min_separation_m=min_separation_m,
         )
         if candidate.is_valid:
             valid_customers.append(candidate)
         else:
             rejected_count += 1
+            rejection_reasons[candidate.status] = rejection_reasons.get(candidate.status, 0) + 1
 
     return {
         "customers": valid_customers,
@@ -550,7 +615,9 @@ def generate_random_customers(
         "generated_count": len(valid_customers),
         "attempts": total_attempts,
         "rejected_count": rejected_count,
+        "rejection_reasons": rejection_reasons,
         "seed": seed,
+        "min_separation_m": float(min_separation_m),
         "is_complete": len(valid_customers) == count,
     }
 

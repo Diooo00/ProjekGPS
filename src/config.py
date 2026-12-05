@@ -50,6 +50,7 @@ DEFAULT_MAX_DETOUR_RATIO: Final[float] = 1.35
 DEFAULT_MAX_EDGE_OVERLAP_RATIO: Final[float] = 0.70
 DEFAULT_RANDOM_SEED: Final[int] = 42
 DEFAULT_MAX_SAMPLING_ATTEMPTS: Final[int] = 100
+DEFAULT_MIN_SEPARATION_M: Final[float] = 50.0
 SNAP_ENDPOINT_EPSILON_M: Final[float] = 0.5
 REVERSE_EDGE_MATCH_TOLERANCE_M: Final[float] = 1.5
 
@@ -60,6 +61,7 @@ CUSTOMER_COUNT_RANGE: Final[tuple[int, int]] = (1, 10)
 SNAP_DISTANCE_RANGE_M: Final[tuple[float, float]] = (20.0, 300.0)
 DETOUR_RATIO_RANGE: Final[tuple[float, float]] = (1.05, 2.00)
 EDGE_OVERLAP_RANGE: Final[tuple[float, float]] = (0.10, 0.95)
+MIN_SEPARATION_RANGE_M: Final[tuple[float, float]] = (0.0, 500.0)
 
 # === Palet Warna Visualisasi Peta ===
 ROUTE_COLORS: Final[dict[str, str]] = {
@@ -89,6 +91,7 @@ class SimulationConfig:
     max_edge_overlap_ratio: float = DEFAULT_MAX_EDGE_OVERLAP_RATIO
     random_seed: int = DEFAULT_RANDOM_SEED
     max_sampling_attempts: int = DEFAULT_MAX_SAMPLING_ATTEMPTS
+    min_separation_m: float = DEFAULT_MIN_SEPARATION_M
     include_cafes: bool = False
 
 
